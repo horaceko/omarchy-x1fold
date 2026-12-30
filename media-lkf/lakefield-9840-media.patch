@@ -1,0 +1,16 @@
+diff --git a/media_driver/linux/gen11/ddi/media_sysinfo_g11.cpp b/media_driver/linux/gen11/ddi/media_sysinfo_g11.cpp
+index 7001fcd..65ce854 100644
+--- a/media_driver/linux/gen11/ddi/media_sysinfo_g11.cpp
++++ b/media_driver/linux/gen11/ddi/media_sysinfo_g11.cpp
+@@ -412,6 +412,11 @@ static bool icllpDevice8a5a = DeviceInfoFactory<GfxDeviceInfo>::
+ static bool icllpDevice8a71 = DeviceInfoFactory<GfxDeviceInfo>::
+     RegisterDevice(0x8a71, &icllpGt05Info);
+ 
++/* Local hack: Lakefield GT2 (ThinkPad X1 Fold). Gen11 graphics, 64 EUs in 8 subslices
++ * like ICL GT2; upstream never registered it. */
++static bool lkfDevice9840 = DeviceInfoFactory<GfxDeviceInfo>::
++    RegisterDevice(0x9840, &icllpGt2Info);
++
+ static bool ehlDevice4500 = DeviceInfoFactory<GfxDeviceInfo>::
+     RegisterDevice(0x4500, &ehlDevInfo);
+ 

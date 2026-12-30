@@ -1,0 +1,12 @@
+[Unit]
+Description=Build Lakefield-patched i915 module for kernel %i
+Documentation=https://github.com/horaceko/omarchy-x1fold
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/lkf-i915/lkf-i915-build %i
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=90min

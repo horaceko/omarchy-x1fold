@@ -1,0 +1,11 @@
+[Unit]
+Description=Ensure Lakefield-patched i915 modules exist for installed kernels
+Documentation=https://github.com/horaceko/omarchy-x1fold
+
+[Service]
+Type=oneshot
+# queue the builds: boot must not wait for them
+ExecStart=/usr/local/lib/lkf-i915/lkf-i915-sync --queue
+
+[Install]
+WantedBy=multi-user.target

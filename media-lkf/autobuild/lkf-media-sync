@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run by the pacman hook (intel-media-driver / intel-gmmlib / libva changed) and at boot.
+# If the installed Lakefield media driver wasn't built for the installed package versions,
+# move it aside (a mismatched media-driver/gmmlib pair could crash inside apps; without it
+# they fall back to software decoding) and queue a rebuild in the background.
+set -uo pipefail
+D=/usr/local/lib/lkf-media
+SO=$D/dri/iHD_drv_video.so
+
+if ! pacman -Q intel-media-driver >/dev/null 2>&1; then
+	[[ -f $SO ]] && mv -f "$SO" "$SO.stale" && echo "lkf-media: intel-media-driver removed; driver disabled"
+	exit 0
+fi
+want=$(pacman -Q intel-media-driver intel-gmmlib libva 2>/dev/null | tr '\n' ' ')
+have=$(cat "$D/built-for" 2>/dev/null)
+[[ -f $SO && $want == "$have" ]] && exit 0
+
+if [[ -f $SO ]]; then
+	mv -f "$SO" "$SO.stale"
+	echo "lkf-media: packages changed ($have-> $want); driver disabled until rebuilt"
+fi
+echo "lkf-media: queueing rebuild (lkf-media-build.service, ~25 min; journalctl -t lkf-media-build)"
+systemctl start --no-block lkf-media-build.service

@@ -1,0 +1,8 @@
+# Allow-list: only what's needed to install battery support is tracked. Everything else
+# here (upstream source copies, build output, test scripts and their logs) is a local
+# byproduct of development.
+/*
+!/.gitignore
+!/ishtp-eclite-lkf.patch
+!/Kbuild.eclite
+!/autobuild/

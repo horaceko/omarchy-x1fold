@@ -1,0 +1,1557 @@
+--- a/hci_intel.c
++++ b/hci_intel.c
+@@ -18,6 +18,10 @@
+ #include <linux/acpi.h>
+ #include <linux/interrupt.h>
+ #include <linux/pm_runtime.h>
++#include <linux/pm_qos.h>
++#include <linux/serdev.h>
++#include <linux/delay.h>
++#include <linux/unaligned.h>
+ 
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+@@ -34,6 +38,7 @@
+ #define STATE_TX_ACTIVE		6
+ #define STATE_SUSPENDED		7
+ #define STATE_LPM_TRANSACTION	8
++#define STATE_PIPELINE		9
+ 
+ #define HCI_LPM_WAKE_PKT 0xf0
+ #define HCI_LPM_PKT 0xf1
+@@ -54,7 +59,8 @@
+ 
+ struct intel_device {
+ 	struct list_head list;
+-	struct platform_device *pdev;
++	struct device *dev;		/* &pdev->dev or &serdev->dev */
++	struct serdev_device *serdev;	/* NULL for the tty/platform variant */
+ 	struct gpio_desc *reset;
+ 	struct hci_uart *hu;
+ 	struct mutex hu_lock;
+@@ -64,14 +70,80 @@
+ static LIST_HEAD(intel_device_list);
+ static DEFINE_MUTEX(intel_device_list_lock);
+ 
++
++/* Find the intel_device (GPIO/PM companion) belonging to this hci_uart: for
++ * serdev it is the serdev device itself, for a tty it is the platform device
++ * sharing the tty's parent UART port. Caller holds intel_device_list_lock.
++ */
++static struct intel_device *intel_hu_to_idev(struct hci_uart *hu)
++{
++	struct intel_device *idev;
++
++	list_for_each_entry(idev, &intel_device_list, list) {
++		if (hu->serdev) {
++			if (idev->serdev == hu->serdev)
++				return idev;
++		} else if (!idev->serdev && hu->tty->dev &&
++			   hu->tty->dev->parent == idev->dev->parent) {
++			return idev;
++		}
++	}
++
++	return NULL;
++}
++
+ struct intel_data {
++	struct mutex rx_lock;	/* serdev: rx_skb vs. setup resetting it */
+ 	struct sk_buff *rx_skb;
+ 	struct sk_buff_head txq;
+ 	struct work_struct busy_work;
+ 	struct hci_uart *hu;
+ 	unsigned long flags;
++	unsigned int speed;	/* current host-side UART speed */
++	bool chip_off;		/* serdev: powered off by intel_serdev_shutdown() */
++	unsigned long chip_off_at;
++	bool resume_fresh;	/* serdev: back from suspend, in its bootloader */
++	/* serdev ACL stall detector, see intel_stall_work() */
++	struct delayed_work stall_work;
++	unsigned long last_progress;	/* last ACL sent from idle / NOCP seen */
++	unsigned long last_recover;
++	unsigned int recoveries;
++	/* serdev pipelined firmware download, see intel_serdev_download() */
++	wait_queue_head_t pipe_wq;
++	atomic_t pipe_out;	/* 0xfc09 sent, no reply yet */
++	atomic_t pipe_credits;	/* ncmd of the latest reply */
++	atomic_t pipe_status;	/* first non-zero reply status */
+ };
+ 
++static const struct hci_uart_proto intel_proto;
++
++/* Drop a partially received frame. The serdev receive path doesn't take
++ * hu->proto_lock (only the tty ldisc one does), so it can't exclude
++ * intel_recv(); rx_lock does.
++ */
++static void intel_rx_reset(struct intel_data *intel)
++{
++	mutex_lock(&intel->rx_lock);
++	kfree_skb(intel->rx_skb);
++	intel->rx_skb = NULL;
++	mutex_unlock(&intel->rx_lock);
++}
++
++static void intel_host_set_baudrate(struct hci_uart *hu, unsigned int speed)
++{
++	struct intel_data *intel = hu->priv;
++
++	if (hu->serdev) {
++		unsigned int actual = serdev_device_set_baudrate(hu->serdev, speed);
++
++		if (actual != speed)
++			bt_dev_info(hu->hdev, "Host UART at %u baud (asked for %u)",
++				    actual, speed);
++	} else
++		hci_uart_set_baudrate(hu, speed);
++	intel->speed = speed;
++}
++
+ static u8 intel_convert_speed(unsigned int speed)
+ {
+ 	switch (speed) {
+@@ -104,14 +176,14 @@
+ 	}
+ }
+ 
+-static int intel_wait_booting(struct hci_uart *hu)
++static int intel_wait_booting(struct hci_uart *hu, unsigned int ms, bool quiet)
+ {
+ 	struct intel_data *intel = hu->priv;
+ 	int err;
+ 
+ 	err = wait_on_bit_timeout(&intel->flags, STATE_BOOTING,
+ 				  TASK_INTERRUPTIBLE,
+-				  msecs_to_jiffies(1000));
++				  msecs_to_jiffies(ms));
+ 
+ 	if (err == -EINTR) {
+ 		bt_dev_err(hu->hdev, "Device boot interrupted");
+@@ -119,7 +191,8 @@
+ 	}
+ 
+ 	if (err) {
+-		bt_dev_err(hu->hdev, "Device boot timeout");
++		if (!quiet)
++			bt_dev_err(hu->hdev, "Device boot timeout");
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -269,7 +342,7 @@
+ {
+ 	struct intel_device *idev = dev_id;
+ 
+-	dev_info(&idev->pdev->dev, "hci_intel irq\n");
++	dev_info(idev->dev, "hci_intel irq\n");
+ 
+ 	mutex_lock(&idev->hu_lock);
+ 	if (idev->hu)
+@@ -277,8 +350,8 @@
+ 	mutex_unlock(&idev->hu_lock);
+ 
+ 	/* Host/Controller are now LPM resumed, trigger a new delayed suspend */
+-	pm_runtime_get(&idev->pdev->dev);
+-	pm_runtime_put_autosuspend(&idev->pdev->dev);
++	pm_runtime_get(idev->dev);
++	pm_runtime_put_autosuspend(idev->dev);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -288,68 +361,61 @@
+ 	struct intel_device *idev;
+ 	int err = -ENODEV;
+ 
+-	if (!hu->tty->dev)
+-		return err;
+-
+ 	mutex_lock(&intel_device_list_lock);
+ 
+-	list_for_each_entry(idev, &intel_device_list, list) {
+-		/* tty device and pdev device should share the same parent
+-		 * which is the UART port.
+-		 */
+-		if (hu->tty->dev->parent != idev->pdev->dev.parent)
+-			continue;
++	idev = intel_hu_to_idev(hu);
++	if (!idev)
++		goto out;
+ 
+-		if (!idev->reset) {
+-			err = -ENOTSUPP;
+-			break;
+-		}
++	if (!idev->reset) {
++		err = -ENOTSUPP;
++		goto out;
++	}
+ 
+-		BT_INFO("hu %p, Switching compatible pm device (%s) to %u",
+-			hu, dev_name(&idev->pdev->dev), powered);
++	BT_INFO("hu %p, Switching compatible pm device (%s) to %u",
++		hu, dev_name(idev->dev), powered);
+ 
+-		gpiod_set_value(idev->reset, powered);
++	gpiod_set_value(idev->reset, powered);
++	err = 0;
+ 
+-		/* Provide to idev a hu reference which is used to run LPM
+-		 * transactions (lpm suspend/resume) from PM callbacks.
+-		 * hu needs to be protected against concurrent removing during
+-		 * these PM ops.
+-		 */
+-		mutex_lock(&idev->hu_lock);
+-		idev->hu = powered ? hu : NULL;
+-		mutex_unlock(&idev->hu_lock);
++	/* Provide to idev a hu reference which is used to run LPM
++	 * transactions (lpm suspend/resume) from PM callbacks.
++	 * hu needs to be protected against concurrent removing during
++	 * these PM ops.
++	 */
++	mutex_lock(&idev->hu_lock);
++	idev->hu = powered ? hu : NULL;
++	mutex_unlock(&idev->hu_lock);
+ 
+-		if (idev->irq < 0)
+-			break;
++	if (idev->irq < 0)
++		goto out;
+ 
+-		if (powered && device_can_wakeup(&idev->pdev->dev)) {
+-			err = devm_request_threaded_irq(&idev->pdev->dev,
+-							idev->irq, NULL,
+-							intel_irq,
+-							IRQF_ONESHOT,
+-							"bt-host-wake", idev);
+-			if (err) {
+-				BT_ERR("hu %p, unable to allocate irq-%d",
+-				       hu, idev->irq);
+-				break;
+-			}
++	if (powered && device_can_wakeup(idev->dev)) {
++		err = devm_request_threaded_irq(idev->dev, idev->irq, NULL,
++						intel_irq, IRQF_ONESHOT,
++						"bt-host-wake", idev);
++		if (err) {
++			BT_ERR("hu %p, unable to allocate irq-%d",
++			       hu, idev->irq);
++			goto out;
++		}
+ 
+-			device_wakeup_enable(&idev->pdev->dev);
++		device_wakeup_enable(idev->dev);
+ 
+-			pm_runtime_set_active(&idev->pdev->dev);
+-			pm_runtime_use_autosuspend(&idev->pdev->dev);
+-			pm_runtime_set_autosuspend_delay(&idev->pdev->dev,
+-							 LPM_SUSPEND_DELAY_MS);
+-			pm_runtime_enable(&idev->pdev->dev);
+-		} else if (!powered && device_may_wakeup(&idev->pdev->dev)) {
+-			devm_free_irq(&idev->pdev->dev, idev->irq, idev);
+-			device_wakeup_disable(&idev->pdev->dev);
++		pm_runtime_set_active(idev->dev);
++		pm_runtime_use_autosuspend(idev->dev);
++		pm_runtime_set_autosuspend_delay(idev->dev,
++						 LPM_SUSPEND_DELAY_MS);
++		pm_runtime_enable(idev->dev);
++	} else if (!powered && device_may_wakeup(idev->dev)) {
++		devm_free_irq(idev->dev, idev->irq, idev);
++		device_wakeup_disable(idev->dev);
+ 
+-			pm_runtime_dont_use_autosuspend(&idev->pdev->dev);
+-			pm_runtime_disable(&idev->pdev->dev);
+-		}
++		pm_runtime_dont_use_autosuspend(idev->dev);
++		pm_runtime_disable(idev->dev);
+ 	}
+ 
++out:
+ 	mutex_unlock(&intel_device_list_lock);
+ 
+ 	return err;
+@@ -361,25 +427,171 @@
+ 						busy_work);
+ 	struct intel_device *idev;
+ 
+-	if (!intel->hu->tty->dev)
+-		return;
+-
+ 	/* Link is busy, delay the suspend */
+ 	mutex_lock(&intel_device_list_lock);
+-	list_for_each_entry(idev, &intel_device_list, list) {
+-		if (intel->hu->tty->dev->parent == idev->pdev->dev.parent) {
+-			pm_runtime_get(&idev->pdev->dev);
+-			pm_runtime_put_autosuspend(&idev->pdev->dev);
+-			break;
+-		}
++	idev = intel_hu_to_idev(intel->hu);
++	if (idev) {
++		pm_runtime_get(idev->dev);
++		pm_runtime_put_autosuspend(idev->dev);
+ 	}
+ 	mutex_unlock(&intel_device_list_lock);
+ }
+ 
++/* ACL stall detection (serdev). Outstanding ACL with no completion for this
++ * long makes the host probe the controller; 0 = off.
++ */
++static unsigned int serdev_stall_ms = 3000;
++module_param(serdev_stall_ms, uint, 0644);
++MODULE_PARM_DESC(serdev_stall_ms,
++		 "Intel serdev: ms of outstanding ACL without completion before the controller is probed (0 = off)");
++
++static bool serdev_stall_reset = true;
++module_param(serdev_stall_reset, bool, 0644);
++MODULE_PARM_DESC(serdev_stall_reset,
++		 "Intel serdev: power cycle the controller when it is wedged (false = only log)");
++
++static unsigned int intel_acl_outstanding(struct hci_dev *hdev)
++{
++	unsigned int acl = hdev->acl_cnt < hdev->acl_pkts ?
++			   hdev->acl_pkts - hdev->acl_cnt : 0;
++	unsigned int le = 0;
++
++	if (hdev->le_pkts && hdev->le_cnt < hdev->le_pkts)
++		le = hdev->le_pkts - hdev->le_cnt;
++
++	return acl + le;
++}
++
++static bool intel_serdev_can_recover(struct hci_uart *hu)
++{
++	struct intel_data *intel = hu->priv;
++	struct hci_dev *hdev = hu->hdev;
++
++	if (!hu->serdev || !intel || !hdev ||
++	    !test_bit(HCI_UART_PROTO_READY, &hu->flags))
++		return false;
++
++	return test_bit(HCI_UP, &hdev->flags) &&
++	       !test_bit(HCI_INIT, &hdev->flags) &&
++	       !hci_dev_test_flag(hdev, HCI_SETUP) &&
++	       !test_bit(STATE_BOOTLOADER, &intel->flags) &&
++	       !intel->chip_off && !intel->resume_fresh;
++}
++
++/* Log which side holds the bytes (CTS low: the controller refuses input; CTS
++ * high and the host buffer not draining: host UART TX stuck; drained: the
++ * controller took them and swallowed them), then power cycle through the
++ * HCI core's reset path, like the resume callback does. Process context.
++ */
++static void intel_serdev_recover(struct hci_uart *hu, const char *why)
++{
++	struct intel_data *intel = hu->priv;
++	struct hci_dev *hdev = hu->hdev;
++	unsigned long t0;
++	unsigned int tx, txq, waited;
++	int tiocm;
++
++	if (!intel_serdev_can_recover(hu))
++		return;
++
++	if (intel->last_recover &&
++	    time_before(jiffies, intel->last_recover + 30 * HZ)) {
++		bt_dev_warn_ratelimited(hdev, "%s, recovery cooldown", why);
++		return;
++	}
++
++	tiocm = serdev_device_get_tiocm(hu->serdev);
++	tx = hu->tx_skb ? hu->tx_skb->len : 0;
++	txq = skb_queue_len(&intel->txq);
++	t0 = jiffies;
++	serdev_device_wait_until_sent(hu->serdev, msecs_to_jiffies(500));
++	waited = jiffies_to_msecs(jiffies - t0);
++
++	if (tiocm < 0)
++		bt_dev_err(hdev, "%s: modem lines unavailable (%d), tx_skb %u bytes, txq %u, host drained in %u ms (limit 500), ACL %u/%u LE %u/%u free; %s (#%u)",
++			   why, tiocm, tx, txq, waited,
++			   hdev->acl_cnt, hdev->acl_pkts,
++			   hdev->le_cnt, hdev->le_pkts,
++			   serdev_stall_reset ? "resetting" : "log only",
++			   intel->recoveries + 1);
++	else
++		bt_dev_err(hdev, "%s: CTS %d RTS %d DSR %d, tx_skb %u bytes, txq %u, host drained in %u ms (limit 500), ACL %u/%u LE %u/%u free; %s (#%u)",
++			   why, !!(tiocm & TIOCM_CTS), !!(tiocm & TIOCM_RTS),
++			   !!(tiocm & TIOCM_DSR), tx, txq, waited,
++			   hdev->acl_cnt, hdev->acl_pkts,
++			   hdev->le_cnt, hdev->le_pkts,
++			   serdev_stall_reset ? "resetting" : "log only",
++			   intel->recoveries + 1);
++
++	intel->last_recover = jiffies;
++	intel->recoveries++;
++
++	if (serdev_stall_reset)
++		hci_reset_dev(hdev);
++}
++
++/* The controller can stop taking host data while still sending its own (the
++ * keyboard's LE ACL kept arriving). The core's 45 s ACL watchdog never fires
++ * then: a late Number of Completed Packets every few seconds refreshes
++ * acl_last_tx, and commands only happen on user action. So after ACL has been
++ * outstanding for serdev_stall_ms, send a local command: a slow radio link
++ * still answers it, a wedged controller times out. Recovery is a power cycle
++ * through hci_reset_dev(), like after resume.
++ */
++static void intel_stall_work(struct work_struct *work)
++{
++	struct intel_data *intel = container_of(to_delayed_work(work),
++						struct intel_data, stall_work);
++	struct hci_uart *hu = intel->hu;
++	struct hci_dev *hdev = hu->hdev;
++	struct sk_buff *skb;
++	unsigned long deadline;
++
++	if (!serdev_stall_ms || !intel_serdev_can_recover(hu))
++		return;
++
++	/* Re-armed by the next ACL enqueue */
++	if (!intel_acl_outstanding(hdev))
++		return;
++
++	deadline = intel->last_progress + msecs_to_jiffies(serdev_stall_ms);
++	if (time_before(jiffies, deadline)) {
++		schedule_delayed_work(&intel->stall_work, deadline - jiffies);
++		return;
++	}
++
++	if (!mutex_trylock(&hdev->req_lock)) {
++		schedule_delayed_work(&intel->stall_work,
++				      msecs_to_jiffies(serdev_stall_ms));
++		return;
++	}
++	skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL,
++			     HCI_CMD_TIMEOUT);
++	mutex_unlock(&hdev->req_lock);
++
++	if (IS_ERR(skb)) {
++		/* Not under req_lock: the reset work takes it */
++		intel_serdev_recover(hu, "ACL stalled, controller not answering");
++		return;
++	}
++
++	kfree_skb(skb);
++	bt_dev_warn_ratelimited(hdev, "ACL stalled for %u ms, controller still answers",
++				jiffies_to_msecs(jiffies - intel->last_progress));
++	intel->last_progress = jiffies;
++	schedule_delayed_work(&intel->stall_work,
++			      msecs_to_jiffies(serdev_stall_ms));
++}
++
++/* HCI core command timeout (hci_cmd_timeout work): same recovery */
++static void intel_serdev_reset(struct hci_dev *hdev)
++{
++	intel_serdev_recover(hci_get_drvdata(hdev), "command timeout");
++}
++
+ static int intel_open(struct hci_uart *hu)
+ {
+ 	struct intel_data *intel;
+-
+ 	BT_DBG("hu %p", hu);
+ 
+ 	if (!hci_uart_has_flow_control(hu))
+@@ -390,9 +602,13 @@
+ 		return -ENOMEM;
+ 
+ 	skb_queue_head_init(&intel->txq);
++	mutex_init(&intel->rx_lock);
+ 	INIT_WORK(&intel->busy_work, intel_busy_work);
++	INIT_DELAYED_WORK(&intel->stall_work, intel_stall_work);
+ 
+ 	intel->hu = hu;
++	/* hci_uart_setup() applies the init speed before any other change */
++	intel->speed = hu->init_speed ? hu->init_speed : intel_proto.init_speed;
+ 
+ 	hu->priv = intel;
+ 
+@@ -409,6 +625,7 @@
+ 	BT_DBG("hu %p", hu);
+ 
+ 	cancel_work_sync(&intel->busy_work);
++	cancel_delayed_work_sync(&intel->stall_work);
+ 
+ 	intel_set_power(hu, false);
+ 
+@@ -467,7 +684,7 @@
+ 	/* This can be the first command sent to the chip, check
+ 	 * that the controller is ready.
+ 	 */
+-	err = intel_wait_booting(hu);
++	err = intel_wait_booting(hu, 1000, false);
+ 
+ 	clear_bit(STATE_BOOTING, &intel->flags);
+ 
+@@ -511,13 +728,380 @@
+ 	/* wait 100ms to change baudrate on controller side */
+ 	msleep(100);
+ 
+-	hci_uart_set_baudrate(hu, speed);
++	intel_host_set_baudrate(hu, speed);
+ 	hci_uart_set_flow_control(hu, false);
+ 
+ 	return 0;
+ }
+ 
+-static int intel_setup(struct hci_uart *hu)
++/* The serdev controller only resets if its reset line stays low long
++ * enough: module reloads (>= 1 s low) always got a fresh bootloader.
++ */
++#define INTEL_SERDEV_OFF_MS	1000
++
++static void intel_serdev_chip_off(struct hci_uart *hu)
++{
++	struct intel_data *intel = hu->priv;
++
++	intel_set_power(hu, false);
++	intel->chip_off = true;
++	intel->chip_off_at = jiffies;
++}
++
++/* Power the controller back on after intel_serdev_chip_off(): it boots into
++ * its bootloader at the init speed. Nothing arrives while it is off, so the
++ * receive state can be reset safely here.
++ */
++static void intel_serdev_chip_on(struct hci_uart *hu)
++{
++	struct intel_data *intel = hu->priv;
++	unsigned long ready = intel->chip_off_at +
++			      msecs_to_jiffies(INTEL_SERDEV_OFF_MS);
++
++	if (time_before(jiffies, ready))
++		msleep(jiffies_to_msecs(ready - jiffies));
++
++	intel_rx_reset(intel);
++	intel_host_set_baudrate(hu, hu->init_speed);
++
++	set_bit(STATE_BOOTING, &intel->flags);
++	intel->chip_off = false;
++	intel_set_power(hu, true);
++}
++
++/* HCI_QUIRK_NON_PERSISTENT_SETUP: hci_serdev only closes the port on power
++ * off, the proto close (reset line low) only runs on unregister. Without
++ * this the operational firmware kept running at the run speed and the next
++ * setup, starting at 115200, couldn't talk to it. Also runs before the
++ * resume reset (hci_reset_dev()).
++ */
++static int intel_serdev_shutdown(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct intel_data *intel = hu->priv;
++
++	/* After suspend the controller already sits in a fresh bootloader:
++	 * no need for a power cycle (and its INTEL_SERDEV_OFF_MS wait).
++	 */
++	if (intel->resume_fresh) {
++		bt_dev_dbg(hdev, "back from suspend, leaving the controller on");
++		return 0;
++	}
++
++	bt_dev_dbg(hdev, "powering the controller off");
++	intel_serdev_chip_off(hu);
++	return 0;
++}
++
++/* Speed for the serdev (CcP) operational firmware, see intel_set_run_speed() */
++static unsigned int serdev_run_speed = 3686400;
++module_param(serdev_run_speed, uint, 0644);
++MODULE_PARM_DESC(serdev_run_speed,
++		 "Intel serdev UART speed for the operational firmware (0 = stay at 115200)");
++
++/* The serdev (CcP) operational firmware always boots at 115200 and refuses
++ * 0xfc06 (Command Disallowed), but takes 0xfc10 { 00 00 <speed LE32> }: what
++ * Windows' ibtuart.sys sends (its inf asks for 3686400). The controller
++ * switches before it answers, so hold it off with RTS while the host
++ * follows, as intel_set_baudrate() does for the bootloader; the Command
++ * Complete then arrives at the new speed. If the controller doesn't answer
++ * at the new speed, go back to the old one.
++ */
++static int intel_set_run_speed(struct hci_uart *hu, unsigned int speed)
++{
++	struct intel_data *intel = hu->priv;
++	struct hci_dev *hdev = hu->hdev;
++	unsigned int old_speed = intel->speed;
++	u8 cmd[] = { 0x10, 0xfc, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	struct sk_buff *skb;
++
++	bt_dev_info(hdev, "Change controller speed to %u (0xfc10)", speed);
++
++	put_unaligned_le32(speed, &cmd[5]);
++	skb = bt_skb_alloc(sizeof(cmd), GFP_KERNEL);
++	if (!skb)
++		return -ENOMEM;
++	skb_put_data(skb, cmd, sizeof(cmd));
++	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
++
++	hci_uart_set_flow_control(hu, true);
++
++	skb_queue_tail(&intel->txq, skb);
++	hci_uart_tx_wakeup(hu);
++	usleep_range(2000, 3000);
++	serdev_device_wait_until_sent(hu->serdev, msecs_to_jiffies(100));
++	msleep(50);
++
++	intel_host_set_baudrate(hu, speed);
++	hci_uart_set_flow_control(hu, false);
++	msleep(20);
++
++	skb = __hci_cmd_sync(hdev, 0xfc05, 0, NULL, HCI_CMD_TIMEOUT);
++	if (!IS_ERR(skb)) {
++		kfree_skb(skb);
++		return 0;
++	}
++
++	bt_dev_warn(hdev, "No answer at %u baud (%ld), back to %u", speed,
++		    PTR_ERR(skb), old_speed);
++	intel_host_set_baudrate(hu, old_speed);
++	msleep(50);
++	skb = __hci_cmd_sync(hdev, 0xfc05, 0, NULL, HCI_CMD_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++	kfree_skb(skb);
++	return -EIO;
++}
++
++/* Pipelined firmware download (serdev). btintel_download_firmware() sends
++ * the ~3200 secure send commands (0xfc09) one at a time through
++ * __hci_cmd_sync(), ~890 us per round trip against 430 us on the wire. The
++ * bootloader reports ncmd = 31, so queue several and let intel_recv_event()
++ * count the replies. Mirrors btintel_download_firmware() for the RSA header.
++ */
++static unsigned int serdev_boot_wait_ms = 100;
++module_param(serdev_boot_wait_ms, uint, 0644);
++MODULE_PARM_DESC(serdev_boot_wait_ms,
++		 "serdev: how long setup waits for the bootloader's boot notification; a controller that really boots sends it within ~15 ms, one already running since power-on never does");
++
++static unsigned int serdev_dl_window = 8;
++module_param(serdev_dl_window, uint, 0644);
++MODULE_PARM_DESC(serdev_dl_window,
++		 "Max outstanding firmware fragments in the serdev download; 1 = stock synchronous btintel path");
++
++#define INTEL_RSA_HEADER_LEN	644
++#define INTEL_CMD_SECURE_SEND	0xfc09
++#define INTEL_CMD_WRITE_BOOT_PARAMS	0xfc0e
++#define INTEL_PIPE_TIMEOUT	msecs_to_jiffies(2000)
++
++struct intel_write_boot_params {
++	__le32 boot_addr;
++	u8 fw_build_num;
++	u8 fw_build_ww;
++	u8 fw_build_yy;
++} __packed;
++
++struct intel_dl {
++	struct hci_uart *hu;
++	unsigned int window;
++	unsigned int frags;
++	unsigned int max_inflight;
++};
++
++static bool intel_serdev_fw_version(struct hci_dev *hdev, u8 num, u8 ww, u8 yy,
++				    const struct firmware *fw, u32 *boot_addr)
++{
++	const u8 *fw_ptr = fw->data;
++
++	while (fw_ptr - fw->data < fw->size) {
++		struct hci_command_hdr *cmd = (void *)fw_ptr;
++
++		if (le16_to_cpu(cmd->opcode) == INTEL_CMD_WRITE_BOOT_PARAMS) {
++			struct intel_write_boot_params *params;
++
++			params = (void *)(fw_ptr + sizeof(*cmd));
++
++			*boot_addr = le32_to_cpu(params->boot_addr);
++
++			bt_dev_info(hdev, "Boot Address: 0x%x", *boot_addr);
++
++			bt_dev_info(hdev, "Firmware Version: %u-%u.%u",
++				    params->fw_build_num, params->fw_build_ww,
++				    params->fw_build_yy);
++
++			return (num == params->fw_build_num &&
++				ww == params->fw_build_ww &&
++				yy == params->fw_build_yy);
++		}
++
++		fw_ptr += sizeof(*cmd) + cmd->plen;
++	}
++
++	return false;
++}
++
++/* Queue one 0xfc09 once the window and the controller's budget allow it */
++static int intel_pipe_send(struct intel_dl *dl, u8 type, const u8 *data,
++			   unsigned int len)
++{
++	struct intel_data *intel = dl->hu->priv;
++	struct hci_command_hdr *hdr;
++	struct sk_buff *skb;
++	int out;
++
++	if (!wait_event_timeout(intel->pipe_wq,
++				atomic_read(&intel->pipe_status) ||
++				atomic_read(&intel->pipe_out) <
++				min_t(int, dl->window,
++				      atomic_read(&intel->pipe_credits)),
++				INTEL_PIPE_TIMEOUT)) {
++		bt_dev_err(dl->hu->hdev,
++			   "Firmware fragment %u: no reply (outstanding %d)",
++			   dl->frags, atomic_read(&intel->pipe_out));
++		return -ETIMEDOUT;
++	}
++	if (atomic_read(&intel->pipe_status))
++		return -EIO;
++
++	skb = bt_skb_alloc(sizeof(*hdr) + 1 + len, GFP_KERNEL);
++	if (!skb)
++		return -ENOMEM;
++
++	hdr = skb_put(skb, sizeof(*hdr));
++	hdr->opcode = cpu_to_le16(INTEL_CMD_SECURE_SEND);
++	hdr->plen = len + 1;
++	skb_put_u8(skb, type);
++	skb_put_data(skb, data, len);
++	hci_skb_pkt_type(skb) = HCI_COMMAND_PKT;
++
++	out = atomic_inc_return(&intel->pipe_out);
++	if (out > dl->max_inflight)
++		dl->max_inflight = out;
++	dl->frags++;
++
++	skb_queue_tail(&intel->txq, skb);
++	hci_uart_tx_wakeup(dl->hu);
++
++	return 0;
++}
++
++/* Same split as btintel_secure_send() */
++static int intel_pipe_secure_send(struct intel_dl *dl, u8 type, u32 plen,
++				  const u8 *param)
++{
++	while (plen > 0) {
++		unsigned int len = (plen > 252) ? 252 : plen;
++		int err = intel_pipe_send(dl, type, param, len);
++
++		if (err)
++			return err;
++
++		plen -= len;
++		param += len;
++	}
++
++	return 0;
++}
++
++static int intel_pipe_run(struct intel_dl *dl, const struct firmware *fw)
++{
++	struct hci_dev *hdev = dl->hu->hdev;
++	struct intel_data *intel = dl->hu->priv;
++	const u8 *fw_ptr;
++	u32 frag_len;
++	int err;
++
++	err = intel_pipe_secure_send(dl, 0x00, 128, fw->data);
++	if (err < 0) {
++		bt_dev_err(hdev, "Failed to send firmware header (%d)", err);
++		return err;
++	}
++
++	err = intel_pipe_secure_send(dl, 0x03, 256, fw->data + 128);
++	if (err < 0) {
++		bt_dev_err(hdev, "Failed to send firmware pkey (%d)", err);
++		return err;
++	}
++
++	err = intel_pipe_secure_send(dl, 0x02, 256, fw->data + 388);
++	if (err < 0) {
++		bt_dev_err(hdev, "Failed to send firmware signature (%d)", err);
++		return err;
++	}
++
++	fw_ptr = fw->data + INTEL_RSA_HEADER_LEN;
++	frag_len = 0;
++
++	while (fw_ptr - fw->data < fw->size) {
++		struct hci_command_hdr *cmd = (void *)(fw_ptr + frag_len);
++
++		frag_len += sizeof(*cmd) + cmd->plen;
++
++		if (!(frag_len % 4)) {
++			err = intel_pipe_secure_send(dl, 0x01, frag_len, fw_ptr);
++			if (err < 0) {
++				bt_dev_err(hdev,
++					   "Failed to send firmware data (%d)",
++					   err);
++				return err;
++			}
++
++			fw_ptr += frag_len;
++			frag_len = 0;
++		}
++	}
++
++	/* Wait for the last replies */
++	if (!wait_event_timeout(intel->pipe_wq,
++				atomic_read(&intel->pipe_status) ||
++				!atomic_read(&intel->pipe_out),
++				INTEL_PIPE_TIMEOUT)) {
++		bt_dev_err(hdev, "Firmware fragment %u: no reply (outstanding %d)",
++			   dl->frags, atomic_read(&intel->pipe_out));
++		return -ETIMEDOUT;
++	}
++	if (atomic_read(&intel->pipe_status))
++		return -EIO;
++
++	return 0;
++}
++
++static int intel_serdev_download(struct hci_uart *hu, struct intel_version *ver,
++				 const struct firmware *fw, u32 *boot_param,
++				 unsigned int window)
++{
++	struct hci_dev *hdev = hu->hdev;
++	struct intel_data *intel = hu->priv;
++	struct intel_dl dl = { .hu = hu, .window = window };
++	ktime_t start;
++	int err;
++
++	switch (ver->hw_variant) {
++	case 0x0b:	/* SfP */
++	case 0x0c:	/* WsP */
++		/* Skip version checking */
++		break;
++	default:
++		if (intel_serdev_fw_version(hdev, ver->fw_build_num,
++					    ver->fw_build_ww, ver->fw_build_yy,
++					    fw, boot_param)) {
++			bt_dev_info(hdev, "Firmware already loaded");
++			return -EALREADY;
++		}
++	}
++
++	if (ver->fw_variant == 0x23)
++		return -EINVAL;
++
++	init_waitqueue_head(&intel->pipe_wq);
++	atomic_set(&intel->pipe_out, 0);
++	atomic_set(&intel->pipe_credits, 1);
++	atomic_set(&intel->pipe_status, 0);
++
++	start = ktime_get();
++	set_bit(STATE_PIPELINE, &intel->flags);
++
++	err = intel_pipe_run(&dl, fw);
++
++	/* The fallback retries use __hci_cmd_sync() and need their replies */
++	clear_bit(STATE_PIPELINE, &intel->flags);
++
++	if (err)
++		return err;
++
++	bt_dev_info(hdev, "Pipelined download: %u fragments in %u ms, window %u, max in flight %u",
++		    dl.frags, (unsigned int)ktime_to_ms(ktime_sub(ktime_get(), start)),
++		    window, dl.max_inflight);
++
++	return 0;
++}
++
++
++/* One setup attempt. dl_speed (serdev only): download speed, 0 = default;
++ * dl_window (serdev only): outstanding firmware fragments, 1 = stock path
++ */
++static int intel_setup_once(struct hci_uart *hu, unsigned int dl_speed,
++			    unsigned int dl_window)
+ {
+ 	struct intel_data *intel = hu->priv;
+ 	struct hci_dev *hdev = hu->hdev;
+@@ -539,6 +1123,31 @@
+ 	hu->hdev->set_diag = btintel_set_diag;
+ 	hu->hdev->set_bdaddr = btintel_set_bdaddr;
+ 
++	if (hu->serdev) {
++		/* The serdev controller loses its firmware across system
++		 * suspend, so run this setup on every open (the resume
++		 * callback forces a close/open). Start from a clean state:
++		 * hci_uart_setup() has just put the host at the init speed.
++		 */
++		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++		hdev->shutdown = intel_serdev_shutdown;
++		hdev->reset = intel_serdev_reset;
++		clear_bit(STATE_FIRMWARE_LOADED, &intel->flags);
++		clear_bit(STATE_FIRMWARE_FAILED, &intel->flags);
++		clear_bit(STATE_DOWNLOADING, &intel->flags);
++		intel->speed = hu->init_speed;
++		intel->resume_fresh = false;
++		if (intel->chip_off) {
++			intel_serdev_chip_on(hu);
++		} else {
++			/* An idle controller sends nothing, but a garbled
++			 * packet start (e.g. its boot notification after a
++			 * resume, at the wrong speed) could swallow a reply.
++			 */
++			intel_rx_reset(intel);
++		}
++	}
++
+ 	/* Set the default boot parameter to 0x0 and it is updated to
+ 	 * SKU specific boot parameter after reading Intel_Write_Boot_Params
+ 	 * command while downloading the firmware.
+@@ -556,12 +1165,24 @@
+ 		oper_speed = hu->oper_speed;
+ 	else
+ 		oper_speed = hu->proto->oper_speed;
++	if (dl_speed && oper_speed > dl_speed)
++		oper_speed = dl_speed;
+ 
+ 	if (oper_speed && init_speed && oper_speed != init_speed)
+ 		speed_change = 1;
+ 
+-	/* Check that the controller is ready */
+-	err = intel_wait_booting(hu);
++	/* Check that the controller is ready. On serdev it may have been
++	 * running since power-on and then never sends the boot notification,
++	 * so only wait briefly.
++	 */
++	if (hu->serdev) {
++		err = intel_wait_booting(hu, serdev_boot_wait_ms, true);
++		if (err == -ETIMEDOUT)
++			bt_dev_info(hdev, "No boot notification within %u ms, assuming the bootloader is running",
++				    serdev_boot_wait_ms);
++	} else {
++		err = intel_wait_booting(hu, 1000, false);
++	}
+ 
+ 	clear_bit(STATE_BOOTING, &intel->flags);
+ 
+@@ -576,6 +1197,35 @@
+ 	 * loaded.
+ 	 */
+ 	err = btintel_read_version(hdev, &ver);
++	/* After a resume the serdev controller can need a moment before it
++	 * answers, even though its boot notification already arrived.
++	 */
++	for (int i = 0; hu->serdev && err == -ETIMEDOUT && i < 2; i++) {
++		bt_dev_warn(hdev, "Controller not answering yet, retrying");
++		msleep(1000);
++		err = btintel_read_version(hdev, &ver);
++	}
++	/* The operational firmware can survive a close (the reset line
++	 * doesn't always reset it) and then still runs at the run speed.
++	 */
++	if (hu->serdev && err == -ETIMEDOUT && serdev_run_speed &&
++	    serdev_run_speed != intel->speed) {
++		bt_dev_warn(hdev, "Trying %u baud", serdev_run_speed);
++		intel_host_set_baudrate(hu, serdev_run_speed);
++		msleep(20);
++		err = btintel_read_version(hdev, &ver);
++		if (err)
++			intel_host_set_baudrate(hu, hu->init_speed);
++	}
++	/* Last resort: a full power cycle into the bootloader */
++	if (hu->serdev && err == -ETIMEDOUT) {
++		bt_dev_warn(hdev, "Controller not answering, power cycling it");
++		intel_serdev_chip_off(hu);
++		intel_serdev_chip_on(hu);
++		intel_wait_booting(hu, 1000, false);
++		clear_bit(STATE_BOOTING, &intel->flags);
++		err = btintel_read_version(hdev, &ver);
++	}
+ 	if (err)
+ 		return err;
+ 
+@@ -597,7 +1247,10 @@
+ 	switch (ver.hw_variant) {
+ 	case 0x0b:	/* LnP */
+ 	case 0x0c:	/* WsP */
++	case 0x11:	/* JfP */
+ 	case 0x12:	/* ThP */
++	case 0x13:	/* HrP */
++	case 0x14:	/* CcP */
+ 		break;
+ 	default:
+ 		bt_dev_err(hdev, "Unsupported Intel hardware variant (%u)",
+@@ -623,6 +1276,14 @@
+ 	if (ver.fw_variant == 0x23) {
+ 		clear_bit(STATE_BOOTLOADER, &intel->flags);
+ 		btintel_check_bdaddr(hdev);
++		if (hu->serdev && serdev_run_speed &&
++		    serdev_run_speed != intel->speed) {
++			err = intel_set_run_speed(hu, serdev_run_speed);
++			if (err && err != -EIO)
++				return err;
++		}
++		bt_dev_info(hdev, "Operational firmware already running, UART at %u baud",
++			    intel->speed);
+ 		return 0;
+ 	}
+ 
+@@ -674,7 +1335,11 @@
+ 	 * variant, HW revision and FW revision, as these are dependent on CNVi
+ 	 * and RF Combination.
+ 	 *
+-	 *   18 (0x12) for iBT3.5 (ThP/JfP)
++	 *   17 (0x11) for iBT3.5 (JfP)
++	 *   18 (0x12) for iBT3.5 (ThP)
++	 *   19 (0x13) for iBT3.5 (HrP)
++	 *   20 (0x14) for iBT3.5 (CcP, e.g. the UART-attached AX200 BT core
++	 *             of the Lenovo ThinkPad X1 Fold Gen 1)
+ 	 *
+ 	 * The firmware file name for these will be
+ 	 * ibt-<hw_variant>-<hw_revision>-<fw_revision>.sfi.
+@@ -686,7 +1351,10 @@
+ 		snprintf(fwname, sizeof(fwname), "intel/ibt-%u-%u.sfi",
+ 			 ver.hw_variant, le16_to_cpu(params.dev_revid));
+ 		break;
++	case 0x11:      /* JfP */
+ 	case 0x12:      /* ThP */
++	case 0x13:      /* HrP */
++	case 0x14:      /* CcP */
+ 		snprintf(fwname, sizeof(fwname), "intel/ibt-%u-%u-%u.sfi",
+ 			 ver.hw_variant, ver.hw_revision, ver.fw_revision);
+ 		break;
+@@ -696,6 +1364,22 @@
+ 		return -EINVAL;
+ 	}
+ 
++	/* serdev has no generic set_baudrate hook (see intel_serdev_proto):
++	 * switch the bootloader here for the download. Like Windows, use
++	 * 0xfc10, which takes any speed; if the controller doesn't answer at
++	 * the new speed, fall back to 0xfc06 at 3M.
++	 */
++	if (hu->serdev && speed_change) {
++		err = intel_set_run_speed(hu, oper_speed);
++		if (err == -EIO) {
++			bt_dev_warn(hdev, "Falling back to 0xfc06 for the download");
++			err = intel_set_baudrate(hu, 3000000);
++		}
++		if (err)
++			return err;
++	}
++
++
+ 	err = request_firmware(&fw, fwname, &hdev->dev);
+ 	if (err < 0) {
+ 		bt_dev_err(hdev, "Failed to load Intel firmware file (%d)",
+@@ -712,7 +1396,10 @@
+ 		snprintf(fwname, sizeof(fwname), "intel/ibt-%u-%u.ddc",
+ 			 ver.hw_variant, le16_to_cpu(params.dev_revid));
+ 		break;
++	case 0x11:      /* JfP */
+ 	case 0x12:      /* ThP */
++	case 0x13:      /* HrP */
++	case 0x14:      /* CcP */
+ 		snprintf(fwname, sizeof(fwname), "intel/ibt-%u-%u-%u.ddc",
+ 			 ver.hw_variant, ver.hw_revision, ver.fw_revision);
+ 		break;
+@@ -732,7 +1419,10 @@
+ 	set_bit(STATE_DOWNLOADING, &intel->flags);
+ 
+ 	/* Start firmware downloading and get boot parameter */
+-	err = btintel_download_firmware(hdev, &ver, fw, &boot_param);
++	if (hu->serdev && dl_window > 1)
++		err = intel_serdev_download(hu, &ver, fw, &boot_param, dl_window);
++	else
++		err = btintel_download_firmware(hdev, &ver, fw, &boot_param);
+ 	if (err < 0)
+ 		goto done;
+ 
+@@ -787,8 +1477,14 @@
+ 	if (err < 0 && err != -EALREADY)
+ 		return err;
+ 
+-	/* We need to restore the default speed before Intel reset */
+-	if (speed_change) {
++	/* We need to restore the default speed before Intel reset. Not for
++	 * serdev: asking the bootloader to go back to the init speed with the
++	 * flow-control dance is unreliable on CcP (the boot notification is
++	 * sometimes garbled), and the operational firmware always boots at
++	 * the init speed anyway. So send the reset at the current speed and
++	 * switch the host side as soon as it has left the UART.
++	 */
++	if (speed_change && !hu->serdev) {
+ 		err = intel_set_baudrate(hu, init_speed);
+ 		if (err)
+ 			return err;
+@@ -802,6 +1498,17 @@
+ 	if (err)
+ 		return err;
+ 
++	if (hu->serdev && intel->speed != init_speed) {
++		/* The Command Complete for the reset is injected when the
++		 * command is dequeued, possibly before the write work has
++		 * handed it to serdev: give it a moment, then wait for the
++		 * bytes to go out. The firmware takes ~16 ms to boot.
++		 */
++		usleep_range(2000, 3000);
++		serdev_device_wait_until_sent(hu->serdev, msecs_to_jiffies(100));
++		intel_host_set_baudrate(hu, init_speed);
++	}
++
+ 	/* The bootloader will not indicate when the device is ready. This
+ 	 * is done by the operational firmware sending bootup notification.
+ 	 *
+@@ -811,7 +1518,19 @@
+ 	 */
+ 	bt_dev_info(hdev, "Waiting for device to boot");
+ 
+-	err = intel_wait_booting(hu);
++	err = intel_wait_booting(hu, 1000, false);
++	if (err == -ETIMEDOUT && hu->serdev) {
++		/* Boot notification missed or garbled; check that the
++		 * operational firmware answers at the init speed.
++		 */
++		bt_dev_warn(hdev, "No boot notification, checking the controller at %u baud",
++			    intel->speed);
++		skb = __hci_cmd_sync(hdev, 0xfc05, 0, NULL, HCI_CMD_TIMEOUT);
++		if (IS_ERR(skb))
++			return PTR_ERR(skb);
++		kfree_skb(skb);
++		err = 0;
++	}
+ 	if (err)
+ 		return err;
+ 
+@@ -823,20 +1542,22 @@
+ 
+ 	bt_dev_info(hdev, "Device booted in %llu usecs", duration);
+ 
++	if (hu->serdev && serdev_run_speed && serdev_run_speed != intel->speed) {
++		/* Like Windows: give the firmware 50 ms after booting */
++		msleep(50);
++		err = intel_set_run_speed(hu, serdev_run_speed);
++		if (err && err != -EIO)
++			return err;
++	}
++
+ 	/* Enable LPM if matching pdev with wakeup enabled, set TX active
+ 	 * until further LPM TX notification.
+ 	 */
+ 	mutex_lock(&intel_device_list_lock);
+-	list_for_each_entry(idev, &intel_device_list, list) {
+-		if (!hu->tty->dev)
+-			break;
+-		if (hu->tty->dev->parent == idev->pdev->dev.parent) {
+-			if (device_may_wakeup(&idev->pdev->dev)) {
+-				set_bit(STATE_LPM_ENABLED, &intel->flags);
+-				set_bit(STATE_TX_ACTIVE, &intel->flags);
+-			}
+-			break;
+-		}
++	idev = intel_hu_to_idev(hu);
++	if (idev && device_may_wakeup(idev->dev)) {
++		set_bit(STATE_LPM_ENABLED, &intel->flags);
++		set_bit(STATE_TX_ACTIVE, &intel->flags);
+ 	}
+ 	mutex_unlock(&intel_device_list_lock);
+ 
+@@ -848,25 +1569,130 @@
+ 		return PTR_ERR(skb);
+ 	kfree_skb(skb);
+ 
+-	if (speed_change) {
++	/* The serdev (CcP) operational firmware refuses 0xfc06 with Command
++	 * Disallowed; its speed was set with 0xfc10 right after booting.
++	 */
++	if (speed_change && !hu->serdev) {
+ 		err = intel_set_baudrate(hu, oper_speed);
+ 		if (err)
+ 			return err;
+ 	}
+ 
+-	bt_dev_info(hdev, "Setup complete");
++	bt_dev_info(hdev, "Setup complete, UART at %u baud", intel->speed);
+ 
+ 	clear_bit(STATE_BOOTLOADER, &intel->flags);
+ 
+ 	return 0;
+ }
+ 
++/* Errors a fresh attempt can't fix: missing firmware file, unsupported
++ * hardware or firmware variant. -EHOSTDOWN/-ENETDOWN: hci_suspend_dev() or
++ * the device going down cancelled the setup; do not power cycle meanwhile.
++ */
++static bool intel_serdev_setup_fatal(int err)
++{
++	return err == -ENOENT || err == -EINVAL || err == -ENODEV ||
++	       err == -EBADF || err == -ENOMEM || err == -EINTR ||
++	       err == -EHOSTDOWN || err == -ENETDOWN;
++}
++
++#define INTEL_SERDEV_SETUP_TRIES	3
++
++/* serdev: a failed setup left the controller wherever it stopped (once: a
++ * firmware download at 6M after resume died with "0xfc09 tx timeout") and
++ * the HCI core doesn't retry, so hci0 stayed down until the next power on.
++ * Power cycle it (fresh bootloader at the init speed) and try again; the
++ * last attempt downloads at 3M. After any final failure, leave it powered
++ * off so the next open starts clean.
++ */
++static int intel_setup_serdev(struct hci_uart *hu)
++{
++	struct hci_dev *hdev = hu->hdev;
++	int err, i;
++
++	/* Pipeline only the first attempt; the retries use the proven path */
++	unsigned int window = serdev_dl_window;
++
++	for (i = 1; ; i++) {
++		err = intel_setup_once(hu, i == INTEL_SERDEV_SETUP_TRIES ?
++					   3000000 : 0, i == 1 ? window : 1);
++		if (!err)
++			return 0;
++		intel_serdev_chip_off(hu);
++		if (intel_serdev_setup_fatal(err))
++			return err;
++		if (i == INTEL_SERDEV_SETUP_TRIES) {
++			bt_dev_err(hdev, "Setup failed (%d), giving up", err);
++			return err;
++		}
++		bt_dev_warn(hdev, "Setup failed (%d), power cycling the controller (attempt %d of %d)",
++			    err, i + 1, INTEL_SERDEV_SETUP_TRIES);
++	}
++}
++
++/* 50 us keeps the CPUs out of C2/C3 (exit 151/1034 us): download 3.33 -> 2.94 s */
++static int serdev_setup_qos_us = 50;
++module_param(serdev_setup_qos_us, int, 0644);
++MODULE_PARM_DESC(serdev_setup_qos_us, "CPU latency limit in us while the serdev controller is set up (firmware download); -1 = none");
++
++static int intel_setup(struct hci_uart *hu)
++{
++	struct pm_qos_request qos = {};
++	int qos_us = serdev_setup_qos_us;
++	int err;
++
++	if (!hu->serdev)
++		return intel_setup_once(hu, 0, 1);
++
++	/* The download is thousands of synchronous round trips, so deep CPU
++	 * idle states (exit latency) slow it down.
++	 */
++	if (qos_us >= 0)
++		cpu_latency_qos_add_request(&qos, qos_us);
++
++	err = intel_setup_serdev(hu);
++
++	if (qos_us >= 0)
++		cpu_latency_qos_remove_request(&qos);
++
++	return err;
++}
++
+ static int intel_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+ 	struct intel_data *intel = hu->priv;
+ 	struct hci_event_hdr *hdr;
+ 
++	/* Replies to the pipelined firmware download stay here */
++	if (test_bit(STATE_PIPELINE, &intel->flags) && skb->len >= 6 &&
++	    (skb->data[0] == 0x0e || skb->data[0] == 0x0f)) {
++		bool cc = skb->data[0] == 0x0e;
++		u16 opcode = get_unaligned_le16(&skb->data[cc ? 3 : 4]);
++
++		if (opcode == INTEL_CMD_SECURE_SEND) {
++			u8 status = skb->data[cc ? 5 : 2];
++			u8 ncmd = skb->data[cc ? 2 : 3];
++
++			if (status && !atomic_cmpxchg(&intel->pipe_status,
++						      0, status))
++				bt_dev_err(hdev, "Firmware fragment failed, status 0x%02x",
++					   status);
++			atomic_set(&intel->pipe_credits, ncmd);
++			if (atomic_read(&intel->pipe_out) > 0)
++				atomic_dec(&intel->pipe_out);
++			wake_up(&intel->pipe_wq);
++			kfree_skb(skb);
++			return 0;
++		}
++	}
++
++	if (hu->serdev && skb->len >= sizeof(*hdr)) {
++		hdr = (void *)skb->data;
++		if (hdr->evt == HCI_EV_NUM_COMP_PKTS)
++			intel->last_progress = jiffies;
++	}
++
+ 	if (!test_bit(STATE_BOOTLOADER, &intel->flags) &&
+ 	    !test_bit(STATE_BOOTING, &intel->flags))
+ 		goto recv;
+@@ -969,6 +1795,7 @@
+ 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
+ 		return -EUNATCH;
+ 
++	mutex_lock(&intel->rx_lock);
+ 	intel->rx_skb = h4_recv_buf(hu, intel->rx_skb, data, count,
+ 				    intel_recv_pkts,
+ 				    ARRAY_SIZE(intel_recv_pkts));
+@@ -977,8 +1804,10 @@
+ 
+ 		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
+ 		intel->rx_skb = NULL;
++		mutex_unlock(&intel->rx_lock);
+ 		return err;
+ 	}
++	mutex_unlock(&intel->rx_lock);
+ 
+ 	return count;
+ }
+@@ -990,22 +1819,29 @@
+ 
+ 	BT_DBG("hu %p skb %p", hu, skb);
+ 
+-	if (!hu->tty->dev)
+-		goto out_enqueue;
+-
+ 	/* Be sure our controller is resumed and potential LPM transaction
+ 	 * completed before enqueuing any packet.
+ 	 */
+ 	mutex_lock(&intel_device_list_lock);
+-	list_for_each_entry(idev, &intel_device_list, list) {
+-		if (hu->tty->dev->parent == idev->pdev->dev.parent) {
+-			pm_runtime_get_sync(&idev->pdev->dev);
+-			pm_runtime_put_autosuspend(&idev->pdev->dev);
+-			break;
+-		}
++	idev = intel_hu_to_idev(hu);
++	/* Runtime PM only exists for the host-wake IRQ (intel_set_power());
++	 * without one (serdev) there is nothing to resume.
++	 */
++	if (idev && idev->irq >= 0) {
++		pm_runtime_get_sync(idev->dev);
++		pm_runtime_put_autosuspend(idev->dev);
+ 	}
+ 	mutex_unlock(&intel_device_list_lock);
+-out_enqueue:
++
++	/* The core counts this packet only after hci_send_frame() */
++	if (hu->serdev && hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT) {
++		if (!intel_acl_outstanding(hu->hdev))
++			intel->last_progress = jiffies;
++		if (serdev_stall_ms && !delayed_work_pending(&intel->stall_work))
++			schedule_delayed_work(&intel->stall_work,
++					      msecs_to_jiffies(serdev_stall_ms));
++	}
++
+ 	skb_queue_tail(&intel->txq, skb);
+ 
+ 	return 0;
+@@ -1134,7 +1970,7 @@
+ 
+ 	mutex_init(&idev->hu_lock);
+ 
+-	idev->pdev = pdev;
++	idev->dev = &pdev->dev;
+ 
+ 	ret = devm_acpi_dev_add_driver_gpios(&pdev->dev, acpi_hci_intel_gpios);
+ 	if (ret)
+@@ -1206,6 +2042,186 @@
+ 	},
+ };
+ 
++#ifdef CONFIG_BT_HCIUART_SERDEV
++/* serdev variant: the controller is described in ACPI as a UartSerialBusV2
++ * child of the UART (e.g. INT33E4 on the Lenovo ThinkPad X1 Fold Gen 1), so
++ * serdev owns the port and there is no tty for btattach. The first GpioIo in
++ * _CRS is the reset/enable line; host-wake (LPM) is not wired up yet.
++ */
++struct intel_serdev {
++	struct hci_uart hu;
++	struct intel_device idev;
++	struct delayed_work resume_work;
++};
++
++/* 6M: download ~3.5 s (3M: ~6.6 s). The LPSS UART clock is 100 MHz with
++ * 16x oversampling, so 6.25M is the host's ceiling; Windows caps at 6M.
++ */
++static unsigned int serdev_oper_speed = 6000000;
++module_param(serdev_oper_speed, uint, 0644);
++MODULE_PARM_DESC(serdev_oper_speed,
++		 "Intel serdev UART speed for the firmware download (0 = stay at 115200)");
++
++/* Like intel_proto, but without the generic set_baudrate step that
++ * hci_uart_setup() runs before ->setup(): on serdev, intel_setup() changes
++ * the speed itself, with 0xfc06 in the bootloader and 0xfc10 once the
++ * operational firmware runs (it refuses 0xfc06), and setup reruns on every
++ * open.
++ */
++static const struct hci_uart_proto intel_serdev_proto = {
++	.id		= HCI_UART_INTEL,
++	.name		= "Intel",
++	.manufacturer	= 2,
++	.init_speed	= 115200,
++	.open		= intel_open,
++	.close		= intel_close,
++	.flush		= intel_flush,
++	.setup		= intel_setup,
++	.recv		= intel_recv,
++	.enqueue	= intel_enqueue,
++	.dequeue	= intel_dequeue,
++};
++
++/* The controller loses its operational firmware across system suspend and
++ * comes back in its bootloader. Force a close/open through the HCI core's
++ * hardware-error path; with HCI_QUIRK_NON_PERSISTENT_SETUP that reruns
++ * intel_setup(), which reloads the firmware if needed. Doing it from the
++ * resume callback itself was too early (the controller sent its boot
++ * notification but did not answer commands), so wait until the system has
++ * finished resuming: within ~2 s of resume ~30% of 6M downloads fail; at
++ * 3 s 0 of 30 (20 synchronous, 10 pipelined), ready 5.0 s after resume.
++ */
++static unsigned int serdev_resume_delay_ms = 3000;
++module_param(serdev_resume_delay_ms, uint, 0644);
++MODULE_PARM_DESC(serdev_resume_delay_ms,
++		 "Intel serdev: delay before the controller is set up again after resume");
++
++static void intel_serdev_resume_work(struct work_struct *work)
++{
++	struct intel_serdev *is = container_of(work, struct intel_serdev,
++					       resume_work.work);
++
++	if (test_bit(HCI_UART_REGISTERED, &is->hu.flags))
++		hci_reset_dev(is->hu.hdev);
++}
++
++static int __maybe_unused intel_serdev_resume(struct device *dev)
++{
++	struct intel_serdev *is = dev_get_drvdata(dev);
++	struct hci_uart *hu = &is->hu;
++	struct intel_data *intel = hu->priv;
++
++	/* The controller woke up in its bootloader at the init speed. Follow
++	 * it right away: the HCI core's own resume commands (PM notifier,
++	 * before our reset) then fail at once ("unknown command") instead of
++	 * timing out one by one at the run speed (~6 s).
++	 */
++	if (intel && test_bit(HCI_UART_PROTO_READY, &hu->flags) &&
++	    !intel->chip_off) {
++		intel_host_set_baudrate(hu, hu->init_speed);
++		intel->resume_fresh = true;
++	}
++
++	schedule_delayed_work(&is->resume_work,
++			      msecs_to_jiffies(serdev_resume_delay_ms));
++
++	return 0;
++}
++
++static SIMPLE_DEV_PM_OPS(intel_serdev_pm_ops, NULL, intel_serdev_resume);
++
++static int intel_serdev_probe(struct serdev_device *serdev)
++{
++	struct device *dev = &serdev->dev;
++	struct intel_serdev *is;
++	struct intel_device *idev;
++	int err;
++
++	is = devm_kzalloc(dev, sizeof(*is), GFP_KERNEL);
++	if (!is)
++		return -ENOMEM;
++
++	is->hu.serdev = serdev;
++	serdev_device_set_drvdata(serdev, is);
++	INIT_DELAYED_WORK(&is->resume_work, intel_serdev_resume_work);
++
++	idev = &is->idev;
++	mutex_init(&idev->hu_lock);
++	idev->dev = dev;
++	idev->serdev = serdev;
++	idev->irq = -ENOENT;
++
++	err = devm_acpi_dev_add_driver_gpios(dev, acpi_hci_intel_gpios);
++	if (err)
++		dev_dbg(dev, "Unable to add GPIO mapping table\n");
++
++	idev->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(idev->reset))
++		return dev_err_probe(dev, PTR_ERR(idev->reset),
++				     "Unable to retrieve reset gpio\n");
++
++	/* Hold the controller in reset briefly so that powering it on in
++	 * intel_open() starts a clean boot into the bootloader.
++	 */
++	msleep(20);
++
++	if (serdev_oper_speed)
++		hci_uart_set_speeds(&is->hu, intel_proto.init_speed,
++				    serdev_oper_speed);
++	else
++		hci_uart_set_speeds(&is->hu, intel_proto.init_speed,
++				    intel_proto.init_speed);
++
++	mutex_lock(&intel_device_list_lock);
++	list_add_tail(&idev->list, &intel_device_list);
++	mutex_unlock(&intel_device_list_lock);
++
++	err = hci_uart_register_device(&is->hu, &intel_serdev_proto);
++	if (err) {
++		mutex_lock(&intel_device_list_lock);
++		list_del(&idev->list);
++		mutex_unlock(&intel_device_list_lock);
++		return err;
++	}
++
++	dev_info(dev, "registered, reset gpio %d\n", desc_to_gpio(idev->reset));
++
++	return 0;
++}
++
++static void intel_serdev_remove(struct serdev_device *serdev)
++{
++	struct intel_serdev *is = serdev_device_get_drvdata(serdev);
++
++	cancel_delayed_work_sync(&is->resume_work);
++
++	/* Closes the protocol, which powers the controller off */
++	hci_uart_unregister_device(&is->hu);
++
++	mutex_lock(&intel_device_list_lock);
++	list_del(&is->idev.list);
++	mutex_unlock(&intel_device_list_lock);
++}
++
++#ifdef CONFIG_ACPI
++static const struct acpi_device_id intel_serdev_acpi_match[] = {
++	{ "INT33E4", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, intel_serdev_acpi_match);
++#endif
++
++static struct serdev_device_driver intel_serdev_driver = {
++	.probe = intel_serdev_probe,
++	.remove = intel_serdev_remove,
++	.driver = {
++		.name = "hci_uart_intel",
++		.acpi_match_table = ACPI_PTR(intel_serdev_acpi_match),
++		.pm = &intel_serdev_pm_ops,
++	},
++};
++#endif /* CONFIG_BT_HCIUART_SERDEV */
++
+ int __init intel_init(void)
+ {
+ 	int err;
+@@ -1214,11 +2230,22 @@
+ 	if (err)
+ 		return err;
+ 
++#ifdef CONFIG_BT_HCIUART_SERDEV
++	err = serdev_device_driver_register(&intel_serdev_driver);
++	if (err) {
++		platform_driver_unregister(&intel_driver);
++		return err;
++	}
++#endif
++
+ 	return hci_uart_register_proto(&intel_proto);
+ }
+ 
+ int __exit intel_deinit(void)
+ {
++#ifdef CONFIG_BT_HCIUART_SERDEV
++	serdev_device_driver_unregister(&intel_serdev_driver);
++#endif
+ 	platform_driver_unregister(&intel_driver);
+ 
+ 	return hci_uart_unregister_proto(&intel_proto);

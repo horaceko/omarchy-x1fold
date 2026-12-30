@@ -1,0 +1,11 @@
+# Allow-list: only what's needed to install the patched i915 is tracked. Everything else here
+# (upstream source trees, build output, test/diagnostic tools, their logs and register dumps)
+# is a local byproduct of development.
+/*
+!/.gitignore
+!/lakefield-9840.patch
+!/install.sh
+!/uninstall.sh
+!/lkf-mesa-pciid.service
+!/lkf-panel-orientation.conf
+!/autobuild/

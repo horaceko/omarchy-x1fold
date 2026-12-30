@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Apply (or --revert, or --status) the LKF fix to Omarchy's shell: Ui/ScreenMoveRemap.qml
+# remaps the bar and wallpaper surfaces on every screen x/y signal, which flashes on each
+# rotation/mode change. Run as root by setup.sh and the pacman hook 92-lkf-omarchy-shell.hook.
+# --status exits 0 = applied, 1 = not applied, 2 = patch doesn't fit (upstream changed).
+# A non-fitting patch only warns and exits 0, so it never breaks a pacman transaction. As root it
+# also sends a best-effort desktop notification (user = LKF_NOTIFY_USER, else LKF_USER from
+# /etc/lkf/config; 5 s limit, every failure ignored).
+# Other patches (face-lkf): --patch FILE, --target REL (file the patch changes, relative to the
+# shell dir; checked for existence, used in messages), --name TEXT (messages), any order.
+set -euo pipefail
+DIR=${LKF_SHELL_DIR:-/usr/share/omarchy/shell}
+PATCH=${LKF_SHELL_PATCH:-/usr/local/lib/lkf-fold/omarchy-shell-remap.patch}
+REL=Ui/ScreenMoveRemap.qml
+NAME="Omarchy shell fix"
+mode=apply
+
+log() { logger -t lkf-omarchy-shell -- "$*" 2>/dev/null || true; }
+run_patch() { # [patch options]: patch the shell dir from $PATCH
+	patch -d "$DIR" -p1 -s -f --no-backup-if-mismatch -r - "$@" <"$PATCH" >/dev/null 2>&1
+}
+
+notify() { # title body: best effort, never fails or hangs
+	local user=${LKF_NOTIFY_USER:-}
+	if [[ -z $user && -r /etc/lkf/config ]]; then
+		user=$( (. /etc/lkf/config; echo "${LKF_USER:-}") 2>/dev/null) || user=
+	fi
+	[[ $EUID -eq 0 && -n $user ]] || return 0
+	timeout 5 systemd-run --quiet --machine="$user@.host" --user --collect \
+		notify-send -a "LKF $NAME" "$1" "$2" >/dev/null 2>&1 || true
+}
+
+usage() { echo "usage: ${0##*/} [--revert | --status] [--patch FILE] [--target REL] [--name TEXT]" >&2; exit 64; }
+while (($#)); do
+	case $1 in
+	--revert | --status) mode=$1 ;;
+	--patch | --target | --name)
+		(($# >= 2)) || usage
+		case $1 in --patch) PATCH=$2 ;; --target) REL=$2 ;; --name) NAME=$2 ;; esac
+		shift ;;
+	*) usage ;;
+	esac
+	shift
+done
+TARGET=$DIR/$REL
+
+if [[ ! -f $TARGET ]]; then
+	echo "Omarchy shell not found ($TARGET); nothing to do."
+	[[ $mode == --status ]] && exit 1
+	exit 0
+fi
+if [[ ! -f $PATCH ]]; then
+	echo "Patch file missing: $PATCH" >&2
+	[[ $mode == --status ]] && exit 2
+	exit 0
+fi
+
+if run_patch --dry-run -R; then state=applied
+elif run_patch --dry-run; then state=clean
+else state=nofit
+fi
+
+case $mode in
+--status)
+	case $state in
+	applied) echo "applied"; exit 0 ;;
+	clean) echo "not applied"; exit 1 ;;
+	*) echo "does not fit"; exit 2 ;;
+	esac ;;
+--revert)
+	case $state in
+	applied) run_patch -R; echo "Reverted the LKF $NAME."; log "reverted" ;;
+	clean) echo "LKF $NAME not applied." ;;
+	*) echo "Omarchy changed $REL; cannot revert the LKF fix." >&2 ;;
+	esac ;;
+apply)
+	case $state in
+	applied) echo "LKF $NAME already applied." ;;
+	clean)
+		run_patch
+		echo "Applied the LKF $NAME (restart the shell to load it)."
+		log "applied" ;;
+	*)
+		msg="Omarchy changed $REL; LKF fix not applied (check whether upstream fixed it)"
+		echo "$msg" >&2; log "$msg"
+		notify "LKF $NAME patch does not fit" "Omarchy changed $REL; the LKF fix was not applied. It needs reworking (see journalctl -t lkf-omarchy-shell)." || true ;;
+	esac ;;
+esac
+exit 0

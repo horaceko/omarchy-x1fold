@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Build and install the patched hci_uart module (X1 Fold UART Bluetooth, ACPI INT33E4)
+# for one kernel.
+#   lkf-bt-build <kernel-release>                build + install to /lib/modules/<kver>/updates
+#   lkf-bt-build <kernel-release> --no-install   build only (for testing), prints module path
+# Fetches the matching upstream drivers/bluetooth (signed tag, verified), applies the patch,
+# builds only hci_uart.ko against the installed headers. On failure nothing is installed
+# (stock hci_uart stays, i.e. no Bluetooth on this machine).
+# The common flow lives in lkf-build.sh (installed at /usr/local/lib/lkf/; a copy next to this
+# script wins, which is how the dry run works: copy this script, ../hci-intel-int33e4.patch,
+# ../Kbuild.hci_uart, ../../lib/lkf-build.sh and ../../lib/keys/gregkh.asc into one directory, then
+#   LKF_CACHE=<dir>/cache <dir>/lkf-bt-build $(uname -r) --no-install ).
+set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
+for l in "$HERE/lkf-build.sh" /usr/local/lib/lkf/lkf-build.sh; do
+	[[ -r $l ]] && { source "$l"; break; }
+done
+declare -F lkf_build_main >/dev/null || { echo "lkf-bt: lkf-build.sh not found" >&2; exit 1; }
+
+COMP=bt
+NOTIFY_APP="X1 Fold Bluetooth"
+FAIL_TITLE="Bluetooth driver rebuild failed for"
+FAIL_HINT="Bluetooth won't work on this kernel."
+SPARSE_PATHS=(/drivers/bluetooth/)
+CHECK_FILES=(drivers/bluetooth/hci_intel.c)
+SRC_REL=drivers/bluetooth
+PATCH_NAME=hci-intel-int33e4.patch
+KBUILD_NAME=Kbuild.hci_uart   # build only hci_uart.ko
+MODULE=hci_uart
+
+lkf_check_module() {
+	local aliases
+	aliases=$(modinfo -F alias "$1")   # capture first: grep -q + pipefail = SIGPIPE race
+	[[ $aliases == *INT33E4* ]] || fail "built module lacks the INT33E4 alias"
+}
+lkf_post_install() {
+	# With the Bluetooth-at-LUKS-prompt hook enabled, the initramfs must carry this module.
+	# For a new kernel, pacman built it before the module existed (stock hci_uart), so
+	# rebuild it now (from the pacman hook, pacman's own mkinitcpio pass follows and picks
+	# the module up; otherwise this waits until pacman's lock is gone).
+	if [[ -f /etc/mkinitcpio.conf.d/zz-lkf-bluetooth.conf ]]; then
+		lkf_rebuild_initramfs "Bluetooth at the LUKS prompt" "no Bluetooth keyboard at the LUKS prompt"
+	fi
+	if [[ $KVER != "$(uname -r)" ]]; then
+		notify "Bluetooth driver ready for $KVER" "The patched hci_uart will be used after you reboot into the new kernel."
+	fi
+}
+
+lkf_build_main "$@"

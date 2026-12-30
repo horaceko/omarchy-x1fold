@@ -1,0 +1,20 @@
+[package]
+name = "lkf-camera-relay"
+version = "0.2.0"
+edition = "2024"
+description = "X1 Fold webcam turned with the device: MJPEG -> VA-API decode -> Vulkan turn -> v4l2loopback"
+license = "MIT"
+publish = false
+
+[dependencies]
+ash = "0.38"
+libc = "0.2"
+
+[build-dependencies]
+bindgen = "0.72"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,3 @@
+# Mesa source/build used only for research (hang-dump decoding); not needed to install
+/mesa-lkf/
+.claude

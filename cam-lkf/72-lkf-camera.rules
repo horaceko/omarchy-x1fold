@@ -1,0 +1,5 @@
+# X1 Fold: hide the real RGB webcam (USB 174f:118e interface 0: capture + metadata node) from
+# the logged-in user, so apps use the turned "Integrated Camera" (v4l2loopback) that
+# lkf-camera-relay feeds. The relay reads the real one through the video group. The IR camera
+# (interface 2) is left alone. Must sort after 70-uaccess and before 73-seat-late.
+SUBSYSTEM=="video4linux", ENV{ID_VENDOR_ID}=="174f", ENV{ID_MODEL_ID}=="118e", ENV{ID_USB_INTERFACE_NUM}=="00", TAG-="uaccess"

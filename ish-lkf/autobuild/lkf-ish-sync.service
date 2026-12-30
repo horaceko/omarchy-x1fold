@@ -1,0 +1,11 @@
+[Unit]
+Description=Ensure patched intel_ishtp_eclite (X1 Fold battery) exists for installed kernels
+Documentation=https://github.com/horaceko/omarchy-x1fold
+
+[Service]
+Type=oneshot
+# queue the builds: boot must not wait for them
+ExecStart=/usr/local/lib/lkf-ish/lkf-ish-sync --queue
+
+[Install]
+WantedBy=multi-user.target

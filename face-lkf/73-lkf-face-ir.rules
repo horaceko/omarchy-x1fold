@@ -1,0 +1,5 @@
+# X1 Fold: switch the IR camera's emitter on whenever the camera appears (USB 174f:118e,
+# interface 02, first video node). The emitter's face-auth mode is off after every boot or USB
+# re-enumeration; without it the IR frames are dark, so `howdy add` / `howdy test` would fail.
+# lkf-ir-emitter is installed by face-lkf/setup.sh.
+ACTION=="add", SUBSYSTEM=="video4linux", ATTR{index}=="0", ENV{ID_USB_INTERFACE_NUM}=="02", ATTRS{idVendor}=="174f", ATTRS{idProduct}=="118e", RUN+="/usr/local/lib/lkf-face/lkf-ir-emitter --on $devnode"

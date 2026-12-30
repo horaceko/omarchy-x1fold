@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/share/omarchy/shell/plugins/lock/Service.qml
+Target = usr/share/omarchy/shell/plugins/lock/LockView.qml
+
+[Action]
+Description = Re-applying the LKF face unlock patch to the Omarchy lock screen...
+When = PostTransaction
+Exec = /usr/local/lib/lkf-face/lkf-omarchy-shell-patch --patch /usr/local/lib/lkf-face/omarchy-lock-face.patch --target plugins/lock/Service.qml --name face-unlock

@@ -1,0 +1,4 @@
+# Out-of-tree build of just intel_ishtp_eclite.ko from a copy of
+# drivers/platform/x86/intel/ishtp_eclite.c. Copied to <src>/Kbuild.
+obj-m := intel_ishtp_eclite.o
+intel_ishtp_eclite-y := ishtp_eclite.o

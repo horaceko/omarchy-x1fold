@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = linux-omarchy
+Target = linux-omarchy-headers
+
+[Action]
+Description = Building patched LPSS driver (intel-lpss-pci) for new kernels (~20 s)...
+When = PostTransaction
+NeedsTargets
+Exec = /usr/local/lib/lkf-lpss/lkf-lpss-sync --hook

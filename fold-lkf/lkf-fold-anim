@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""Blur and darken the X1 Fold's screen as it folds shut.
+
+Daemon (no arguments; runs as the systemd user service lkf-fold-anim.service): reads the
+hinge angle from the ISH hinge IIO device (/dev/iio:deviceN, name "hinge"), eases it and, below
+--start degrees, sets a generated Hyprland screen shader that blurs and dims the picture more
+and more; unfolding past --start (or exiting) removes it again. The hinge sensor only sends
+while the hinge moves, so the service costs nothing at rest.
+
+The IIO buffer is enabled at boot by the udev rule 70-lkf-hinge.rules (direct reads of
+in_angl*_raw return 0, only the buffer delivers angles; the rule also gives the logged-in user
+the node via uaccess). The kernel declares the angle as le:s16/32>>0 but the data is packed
+16-bit, so the angle is the little-endian s16 at the start of each record.
+
+Tuning: `systemctl --user edit lkf-fold-anim` and override ExecStart with options (see --help):
+  --start 97     switch the effect off at or above this angle (on at start - 2, fading in from 0)
+  --full-at 20   angle where the dimming and the blur reach full strength
+  --dim 0.95     darkening at full strength (1 = black)
+  --blur 48      blur radius in px at full strength
+Curve shapes and timings are the constants at the top of this file.
+  lkf-fold-anim --simulate START END STEP [DELAY]   run a fold without the sensor
+  lkf-fold-anim --shots DIR                         with --simulate: screenshot per angle
+Installed to /usr/local/lib/lkf-fold/ by fold-lkf/autobuild/setup.sh.
+"""
+import argparse, json, math, os, re, select, signal, socket, struct, subprocess, sys, threading, time
+
+RT = os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()
+PATHS = [os.path.join(RT, 'lkf-fold-anim-a.frag'), os.path.join(RT, 'lkf-fold-anim-b.frag')]
+PASS = os.path.join(RT, 'lkf-fold-anim-pass.frag')   # pass-through, used to flush old frames
+PASS_SRC = '''#version 300 es
+precision highp float;
+in vec2 v_texcoord;
+uniform sampler2D tex;
+out vec4 fragColor;
+void main() { fragColor = texture(tex, v_texcoord); }
+'''
+FLUSH_CYCLES = 3   # pass-through/off toggles after the effect ends (2 full frames each)
+FLUSH_GAP_S = 0.03
+FRAME = 1 / 60
+QUANT = 0.5       # degrees: the angle baked into the shader is rounded to this
+MIN_STEP = 0.5    # degrees of quantised angle between shader updates
+HOLD_OFF_S = 0.5  # after switching off, don't switch on again for this long
+HOLD_ON_S = 0.3   # after switching on, don't switch off for this long ...
+HOLD_ON_OPEN = 5  # ... unless the angle is at least this many degrees past --start
+ENGAGE_BELOW = 2  # degrees below --start where the effect switches on (and is still zero)
+SMOOTH_S = 0.05   # easing time constant of the shown angle (s)
+SMOOTH_IN_S = 0.15  # same, right after switching on (the entry glide)
+SLOW_IPC_S = 0.05 # log IPC calls slower than this
+RETRY_S = 10      # wait between attempts to open the hinge buffer
+# The ISH computes the fold angle from the gravity vector in the two halves. With the hinge
+# axis near vertical (opened flat, propped up landscape on the stand) gravity says nothing
+# about the angle and the sensor emits garbage (jumps from 180 to 24-40 degrees and back).
+# The IIO gravity sensor's x axis runs along the hinge, so |gx| this large (m/s2, the axis
+# within ~30 degrees of vertical) means the angle can't be trusted.
+VERTICAL_GX = 8.5
+GRAVITY_CHECK_S = 0.5   # minimum time between gravity reads
+IGNORE_LOG_S = 30       # log "ignored hinge" at most this often
+IIO = '/sys/bus/iio/devices'
+
+
+def log(msg):
+    print('lkf-fold-anim: ' + msg, file=sys.stderr, flush=True)
+
+
+TEMPLATE = '''#version 300 es
+precision highp float;
+in vec2 v_texcoord;
+uniform sampler2D tex;
+out vec4 fragColor;
+const float TD = @TD@;            // effect strength 0..1 (ease-out of the fold progress)
+const float DIM = @DIM@;
+const float R = @R@;              // blur radius in pixels
+void main() {
+    vec2 src = v_texcoord;
+    float shade = 1.0 - DIM * TD;
+    vec4 c = texture(tex, src);
+    if (R >= 0.5) {
+        vec2 px = R / vec2(textureSize(tex, 0));
+        vec3 acc = vec3(0.0);
+        // Rotate the disc per pixel (interleaved gradient noise): gaps between the taps turn
+        // into fine grain instead of stripes and ghost copies.
+        float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        for (int i = 0; i < 32; i++) {
+            float rr = sqrt((float(i) + 0.5) / 32.0);
+            float th = float(i) * 2.39996323 + 6.2831853 * jit;
+            acc += texture(tex, src + px * rr * vec2(cos(th), sin(th))).rgb;
+        }
+        c.rgb = acc / 32.0;
+    }
+    fragColor = vec4(c.rgb * shade, c.a);
+}
+'''
+
+
+def hypr_socket():
+    # Started before uwsm imported Hyprland's environment (or Hyprland restarted since), the
+    # signature may be missing or stale: use the newest running instance then (as lkf-rotate).
+    hypr = os.path.join(RT, 'hypr')
+    sig = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    if sig and os.path.exists(os.path.join(hypr, sig, '.socket.sock')):
+        return os.path.join(hypr, sig, '.socket.sock')
+    try:
+        socks = [os.path.join(hypr, d, '.socket.sock') for d in os.listdir(hypr)]
+        socks = [s for s in socks if os.path.exists(s)]
+    except OSError:
+        return None
+    return max(socks, key=os.path.getmtime) if socks else None
+
+
+def hypr_send(cmd):
+    """Send one command to Hyprland's socket; on failure re-resolve the socket once and retry."""
+    err = None
+    for _ in range(2):
+        sock = hypr_socket()
+        if sock is None:
+            err = OSError('no Hyprland socket')
+            break
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2)
+        try:
+            s.connect(sock)
+            s.sendall(cmd.encode())
+            out = b''
+            while chunk := s.recv(65536):
+                out += chunk
+            return out.decode()
+        except OSError as e:
+            err = e
+        finally:
+            s.close()
+    raise err
+
+
+ipc_error = None
+
+
+def ipc(cmd):
+    """hypr_send that never raises; logs a new failure once, and the recovery."""
+    global ipc_error
+    t0 = time.monotonic()
+    try:
+        out = hypr_send(cmd)
+        if time.monotonic() - t0 > SLOW_IPC_S:
+            log('warning: IPC call took %.0f ms: %.60s' % ((time.monotonic() - t0) * 1000, cmd))
+    except Exception as e:
+        if ipc_error is None:
+            log('Hyprland not reachable: %s' % e)
+        ipc_error = str(e)
+        return None
+    if ipc_error is not None:
+        log('Hyprland reachable again')
+        ipc_error = None
+    return out
+
+
+def hypr_lua(lua):
+    return ipc('eval ' + lua)
+
+
+def build_shader(shown, args):
+    s = strength(shown, args)
+    return (TEMPLATE.replace('@TD@', '%.5f' % s)
+            .replace('@DIM@', '%.5f' % args.dim)
+            .replace('@R@', '%.3f' % (args.blur * s)))
+
+
+def strength(a, args):
+    """Effect strength 0..1 at angle a, shared by the dimming and the blur: quadratic ease-out
+    (fastest at the start) over the way from the switch-on angle (exactly 0 there) to --full-at."""
+    engage = args.start - ENGAGE_BELOW
+    x = min(1.0, max(0.0, (engage - a) / (engage - args.full_at)))
+    return 1 - (1 - x) ** 2
+
+
+def read_sysfs(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def find_hinge():
+    """sysfs dir of the IIO device named "hinge" (the number changes between boots), or None."""
+    try:
+        names = os.listdir(IIO)
+    except OSError:
+        return None
+    for d in sorted(names):
+        if d.startswith('iio:device') and read_sysfs('%s/%s/name' % (IIO, d)) == 'hinge':
+            return '%s/%s' % (IIO, d)
+    return None
+
+
+class Gravity:
+    """x axis of the IIO "gravity" sensor. Each read is a synchronous ISH HID request (~10 ms),
+    so read only x, and never in the animation loop."""
+
+    def __init__(self):
+        self.path = None
+        self.scale = 1.0
+        self.warned = False
+
+    def _find(self):
+        try:
+            names = sorted(os.listdir(IIO))
+        except OSError:
+            return False
+        for d in names:
+            dev = '%s/%s' % (IIO, d)
+            if d.startswith('iio:device') and read_sysfs(dev + '/name') == 'gravity':
+                try:
+                    self.scale = float(read_sysfs(dev + '/in_gravity_scale'))
+                except (TypeError, ValueError):
+                    return False
+                self.path = dev + '/in_gravity_x_raw'
+                return True
+        return False
+
+    def x(self):
+        """Gravity along the hinge in m/s2, or None when unavailable (logged once)."""
+        try:
+            if self.path is None and not self._find():
+                raise OSError('no gravity IIO device')
+            return int(read_sysfs(self.path)) * self.scale
+        except (OSError, TypeError, ValueError) as e:
+            self.path = None   # the device number may change: look again next time
+            if not self.warned:
+                log('gravity sensor unavailable (%s); not checking the hinge axis' % e)
+                self.warned = True
+            return None
+
+
+def record_layout(dev):
+    """(record size in bytes, offset of in_angl0) from the enabled scan elements, laid out the
+    way the IIO core does (each element aligned to its own storage size, record aligned to the
+    largest). Also warns if the angle's declared type isn't the known le:s16/32>>0."""
+    elems = []
+    for en in os.listdir(dev + '/scan_elements'):
+        if not en.endswith('_en') or read_sysfs(dev + '/scan_elements/' + en) != '1':
+            continue
+        base = en[:-3]
+        idx = read_sysfs('%s/scan_elements/%s_index' % (dev, base))
+        typ = read_sysfs('%s/scan_elements/%s_type' % (dev, base))
+        m = re.match(r'^(?:le|be):[su]\d+/(\d+)>>\d+$', typ or '')
+        if idx is None or not m:
+            raise ValueError('cannot parse %s (index %r, type %r)' % (base, idx, typ))
+        elems.append((int(idx), base, int(m.group(1)) // 8))
+    off = size = 0
+    angl = None
+    for _, base, nbytes in sorted(elems):
+        off = -(-off // nbytes) * nbytes
+        if base == 'in_angl0':
+            angl = off
+        off += nbytes
+        size = max(size, nbytes)
+    if angl is None:
+        raise ValueError('in_angl0 is not enabled')
+    typ = read_sysfs(dev + '/scan_elements/in_angl0_type')
+    if typ != 'le:s16/32>>0':
+        log('warning: in_angl0_type is %r, not le:s16/32>>0; layout changed (kernel fix?), '
+            'still decoding a little-endian s16 at the start of the record' % typ)
+    return -(-off // size) * size, angl
+
+
+class Hinge:
+    """The hinge IIO buffer: records read from /dev/iio:deviceN (non-blocking)."""
+
+    def __init__(self):
+        self.fd = -1
+        self.why = None   # last reason logged for not being open (log each only once)
+
+    def _fail(self, why):
+        if why != self.why:
+            log(why)
+            self.why = why
+        return False
+
+    def open(self):
+        dev = find_hinge()
+        if dev is None:
+            return self._fail('no hinge IIO device (ISH sensor hub not up yet?); retrying every %d s' % RETRY_S)
+        if read_sysfs(dev + '/buffer/enable') != '1':
+            return self._fail('hinge buffer is not enabled (udev rule 70-lkf-hinge.rules missing or '
+                              'not applied; run fold-lkf/autobuild/setup.sh); retrying every %d s' % RETRY_S)
+        node = '/dev/' + os.path.basename(dev)
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as e:
+            return self._fail('cannot open %s: %s (udev rule 70-lkf-hinge.rules gives the logged-in '
+                              'user access via uaccess; run fold-lkf/autobuild/setup.sh); retrying every %d s'
+                              % (node, e.strerror, RETRY_S))
+        try:
+            self.size, self.off = record_layout(dev)
+        except (OSError, ValueError) as e:
+            os.close(fd)
+            return self._fail('hinge record layout: %s; retrying every %d s' % (e, RETRY_S))
+        self.fd, self.dev = fd, dev
+        self.buf = b''
+        self.drain()   # the buffer runs since boot: everything queued is a stale angle
+        log('reading %s (%d-byte records)' % (node, self.size))
+        self.why = None
+        return True
+
+    def drain(self):
+        try:
+            while os.read(self.fd, 4096):
+                pass
+        except BlockingIOError:
+            pass
+        self.buf = b''
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+        self.fd = -1
+
+    def read(self):
+        """Newest angle (int degrees) among the queued records, or None. Raises OSError when
+        the device is gone."""
+        try:
+            data = os.read(self.fd, 4096)
+        except BlockingIOError:
+            return None
+        if not data:
+            raise OSError('end of file')
+        self.buf += data
+        n = len(self.buf) // self.size
+        if n == 0:
+            return None
+        ang = struct.unpack_from('<h', self.buf, (n - 1) * self.size + self.off)[0]
+        self.buf = self.buf[n * self.size:]
+        return ang
+
+    def still_enabled(self):
+        return read_sysfs(self.dev + '/buffer/enable') == '1'
+
+def decide(below, target, now, t_on, t_off, args):
+    """Pure on/off decision for the raw hinge angle `target`: 'on', 'off' or None. Hysteresis:
+    on at <= start - ENGAGE_BELOW, off at >= --start (typing wobbles the hinge by 1-2 degrees), plus hold-offs
+    so a wobble around a threshold can't toggle the shader quickly."""
+    if not below:
+        if target <= args.start - ENGAGE_BELOW and (t_off is None or now - t_off >= HOLD_OFF_S):
+            return 'on'
+    elif target >= args.start:
+        if t_on is None or now - t_on >= HOLD_ON_S or target >= args.start + HOLD_ON_OPEN:
+            return 'off'
+    return None
+
+
+class Anim:
+    def __init__(self, args):
+        self.args = args
+        self.idx = 0
+        self.active = False
+        self.below = False
+        self.shown = args.start
+        self.sent_at = None
+        self.sent = 0
+        self.t_on = None
+        self.t_off = None
+        self.updates = 0   # shader updates since the last switch-on
+        self.saved_dt = None   # debug:damage_tracking to restore after the effect
+        self.entering = False
+        self.gravity = Gravity()
+        self.check_gravity = not args.simulate   # --simulate runs whatever the orientation
+        self.g_at = None         # monotonic time and result of the last gravity check
+        self.g_vertical = False
+        self.ignored_log = None  # last "ignored hinge" log time
+        self.vertical = threading.Event()   # set by the watcher: hinge axis went vertical
+        self.watching = threading.Event()   # set while the effect is on
+        self.watch_gx = None
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        """While the effect is on, re-read the gravity x every GRAVITY_CHECK_S; the main loop
+        does the switching off (no IPC from here)."""
+        while True:
+            self.watching.wait()
+            gx = self.gravity.x()
+            if gx is not None and abs(gx) >= VERTICAL_GX and self.watching.is_set():
+                self.watch_gx = gx
+                self.vertical.set()
+            time.sleep(GRAVITY_CHECK_S)
+
+    def vertical_now(self, now):
+        """Is the hinge axis vertical (angle unreliable)? Cached for GRAVITY_CHECK_S."""
+        if self.g_at is None or now - self.g_at >= GRAVITY_CHECK_S:
+            gx = self.gravity.x()
+            self.g_vertical = gx is not None and abs(gx) >= VERTICAL_GX
+            self.g_gx = gx
+            self.g_at = now
+        return self.g_vertical
+
+    def set_shader(self, path):
+        if path and self.saved_dt is None:
+            # With partial damage Hyprland redraws only the changed areas into a recycled work
+            # buffer, and the screen shader runs only over those areas; the blur reads up to
+            # the blur radius beyond them, into stale pixels from older frames: flicker around
+            # anything that updates. Damage tracking "monitor" (1) redraws the whole screen
+            # on any change, so the blur only sees fresh pixels. Only while the effect is on.
+            try:
+                self.saved_dt = int(json.loads(ipc('j/getoption debug:damage_tracking') or '{}')['int'])
+            except (ValueError, KeyError, TypeError):
+                self.saved_dt = 2
+            if self.saved_dt > 1:
+                hypr_lua('hl.config({ debug = { damage_tracking = 1 } })')
+        hypr_lua("hl.config({ decoration = { screen_shader = '%s' } })" % path)
+
+    def tick(self, target, dt, now=None):
+        """One animation step toward the raw hinge angle `target`."""
+        now = time.monotonic() if now is None else now
+        what = decide(self.below, target, now, self.t_on, self.t_off, self.args)
+        if self.below and self.vertical.is_set():
+            self.vertical.clear()
+            self.watching.clear()
+            self.below = False
+            self.shown = self.args.start
+            self.t_off = now
+            log('off: hinge axis vertical (gx %.2f) after %.1f s, %d updates'
+                % (self.watch_gx, now - self.t_on, self.updates))
+            self.remove()
+            return
+        if what == 'on' and self.check_gravity and self.vertical_now(now):
+            if self.ignored_log is None or now - self.ignored_log >= IGNORE_LOG_S:
+                self.ignored_log = now
+                log('ignored hinge %g: hinge axis vertical (gx %.2f)' % (target, self.g_gx))
+            what = None
+        if what == 'on':
+            self.vertical.clear()
+            if self.check_gravity:
+                self.watching.set()
+            self.below = True
+            self.shown = self.args.start
+            self.sent_at = None
+            self.t_on = now
+            self.updates = 0
+            self.entering = True   # glide in slowly (SMOOTH_IN_S) until the angle has caught up
+            log('on at %g' % target)
+        elif what == 'off':
+            self.watching.clear()
+            self.below = False
+            self.shown = self.args.start
+            self.t_off = now
+            log('off at %g after %.1f s, %d updates' % (target, now - self.t_on, self.updates))
+            self.remove()
+            return
+        elif not self.below:
+            self.shown = self.args.start
+            return
+        tau = SMOOTH_IN_S if self.entering else SMOOTH_S
+        self.shown += (target - self.shown) * (1 - math.exp(-dt / tau))
+        if abs(target - self.shown) < 0.5:
+            self.entering = False
+        q = round(self.shown / QUANT) * QUANT
+        if self.sent_at is not None and abs(q - self.sent_at) < MIN_STEP:
+            return
+        self.idx ^= 1
+        path = PATHS[self.idx]
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write(build_shader(q, self.args))
+        os.replace(tmp, path)   # Hyprland never sees a half-written file
+        self.set_shader(path)
+        self.sent_at = q
+        self.sent += 1
+        self.updates += 1
+        self.active = True
+
+    def remove(self):
+        # Clearing the option makes Hyprland redraw two full frames, but the output rotates
+        # through more buffers than that; one still holding a blurred frame would later be
+        # repaired only where something changed (other windows flash blurred while typing).
+        # Each switch between a pass-through shader (identical output) and none forces two
+        # more full frames, so every buffer gets an unblurred frame before partial damage
+        # tracking comes back.
+        self.set_shader('')
+        try:
+            with open(PASS + '.tmp', 'w') as f:
+                f.write(PASS_SRC)
+            os.replace(PASS + '.tmp', PASS)
+            for _ in range(FLUSH_CYCLES):
+                time.sleep(FLUSH_GAP_S)
+                hypr_lua("hl.config({ decoration = { screen_shader = '%s' } })" % PASS)
+                time.sleep(FLUSH_GAP_S)
+                hypr_lua("hl.config({ decoration = { screen_shader = '' } })")
+        except OSError as e:
+            log('flush after the effect failed: %s' % e)
+        if self.saved_dt is not None:
+            if self.saved_dt > 1:
+                hypr_lua('hl.config({ debug = { damage_tracking = %d } })' % self.saved_dt)
+            self.saved_dt = None
+        self.active = False
+        self.sent_at = None
+
+
+def simulate(anim, args):
+    start, end, step = (int(float(x)) for x in args.simulate[:3])
+    delay = float(args.simulate[3]) if len(args.simulate) > 3 else 0.2
+    if args.shots:
+        os.makedirs(args.shots, exist_ok=True)
+    a = start
+    t0 = time.monotonic()
+    nxt = t0
+
+    def run_for(target, secs):
+        nonlocal nxt
+        stop = time.monotonic() + secs
+        while time.monotonic() < stop:
+            anim.tick(target, FRAME)
+            nxt += FRAME
+            time.sleep(max(0.0, nxt - time.monotonic()))
+            if nxt < time.monotonic() - 0.5:
+                nxt = time.monotonic()
+    while (step < 0 and a >= end) or (step > 0 and a <= end):
+        run_for(a, delay)
+        if args.shots:
+            lim = time.monotonic() + 0.4
+            while abs(anim.shown - a) > 0.3 and time.monotonic() < lim and a < args.start:
+                run_for(a, FRAME)
+            run_for(a, 0.2)   # let Hyprland render the last shader
+            subprocess.run(['grim', os.path.join(args.shots, 'angle-%d.png' % a)])
+        a += step
+    log('%d shader updates in %.2f s' % (anim.sent, time.monotonic() - t0))
+
+
+def follow(anim, hinge):
+    """Run while the hinge buffer can be read; returns the reason when it can't any more."""
+    target = None
+    last = time.monotonic()
+    checked = last
+    po = select.poll()
+    po.register(hinge.fd, select.POLLIN)
+    while True:
+        # Active: wake every frame to ease; idle: nothing to animate, wake rarely.
+        wait = max(0.0, FRAME - (time.monotonic() - last)) if anim.below else 5.0
+        got = po.poll(wait * 1000)
+        now = time.monotonic()
+        if got:
+            if any(ev & (select.POLLERR | select.POLLHUP | select.POLLNVAL) for _, ev in got):
+                return 'hinge device went away'
+            try:
+                ang = hinge.read()
+            except OSError as e:
+                return 'hinge read failed: %s' % e
+            if ang is not None:
+                target = ang
+        elif not anim.below and now - checked > RETRY_S:
+            checked = now
+            if not hinge.still_enabled():
+                return 'hinge buffer was disabled'
+        if target is None:
+            last = now
+            continue
+        if anim.below or got:
+            anim.tick(target, now - last)
+        last = now
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Blur and darken the X1 Fold's screen as it folds shut")
+    ap.add_argument('--simulate', nargs='+', metavar='V', help='START END STEP [DELAY]: no sensor')
+    ap.add_argument('--shots', metavar='DIR', help='with --simulate: grim screenshot per angle')
+    ap.add_argument('--start', type=float, default=97, help='switch the effect off at or above this angle (on %g degrees below)' % ENGAGE_BELOW)
+    ap.add_argument('--full-at', type=float, default=20, help='angle where dimming and blur reach full strength')
+    ap.add_argument('--dim', type=float, default=0.95, help='darkening at full strength (1 = black)')
+    ap.add_argument('--blur', type=float, default=48, help='blur radius (px) at full strength')
+    args = ap.parse_args()
+    anim = Anim(args)
+    hinge = Hinge()
+
+    def on_sig(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+    signal.signal(signal.SIGHUP, on_sig)
+    try:
+        if args.simulate:
+            simulate(anim, args)
+            return
+        while True:
+            if hinge.open():
+                why = follow(anim, hinge)
+                hinge.close()
+                if anim.active:
+                    anim.remove()
+                anim.below = False
+                anim.watching.clear()
+                log('%s; retrying every %d s' % (why, RETRY_S))
+                hinge.why = None
+            time.sleep(RETRY_S)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        if anim.active:
+            anim.remove()
+        for p in PATHS + [PASS] + [q + '.tmp' for q in PATHS + [PASS]]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+main()

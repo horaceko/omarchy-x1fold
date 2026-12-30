@@ -1,0 +1,14 @@
+[Unit]
+Description=Turn the X1 Fold's picture with the device (iio-sensor-proxy -> Hyprland)
+Documentation=https://github.com/horaceko/omarchy-x1fold
+After=dbus.socket graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/lkf-fold/lkf-rotate
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

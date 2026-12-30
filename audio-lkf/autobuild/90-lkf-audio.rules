@@ -1,0 +1,10 @@
+# Lakefield audio controller (cAVS, 8086:98c8) has no entry in intel-dsp-config, SOF or
+# snd_hda_intel; only the avs driver lists it, and avs then declines because
+# intel-dsp-config answers "legacy". Bind snd_hda_intel with a dynamic ID using Ice Lake's
+# driver_data (AZX_DRIVER_SKL | AZX_DCAPS_INTEL_SKYLAKE = 0x46202403; the kernel rejects
+# a value that matches no table entry). This drives the Realtek ALC287 on the HDA link
+# (speakers). The DMIC array sits behind the DSP and stays unavailable in this mode.
+# Writing new_id fails harmlessly if the driver already knows the ID.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x98c8", \
+  RUN+="/usr/bin/modprobe snd_hda_intel", \
+  RUN+="/bin/sh -c 'echo 8086 98c8 ffffffff ffffffff 0 0 46202403 > /sys/bus/pci/drivers/snd_hda_intel/new_id || true'"

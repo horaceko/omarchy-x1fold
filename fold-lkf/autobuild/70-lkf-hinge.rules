@@ -1,0 +1,18 @@
+# X1 Fold hinge angle for lkf-fold-anim: enable the ISH hinge sensor's IIO buffer at boot.
+# Direct reads of in_angl*_raw return 0; only the buffer delivers angles. The ISH sends only
+# while the hinge moves, so a running buffer costs nothing at rest. uaccess gives the
+# logged-in user /dev/iio:deviceN (this file must sort before 71-seat.rules/73-seat-late.rules).
+ACTION=="remove", GOTO="lkf_hinge_end"
+SUBSYSTEM!="iio", GOTO="lkf_hinge_end"
+KERNEL!="iio:device*", GOTO="lkf_hinge_end"
+ATTR{name}!="hinge", GOTO="lkf_hinge_end"
+
+# The tag must be set on every event, not only "add": logind grants access at login only to
+# devices whose CURRENT tags include uaccess, and the hinge gets a later event during boot that
+# would otherwise leave it without (it stayed root-only after a reboot).
+TAG+="uaccess"
+
+# Assignments run in order; the buffer is enabled last.
+ACTION=="add", ATTR{in_angl_sampling_frequency}="30", ATTR{scan_elements/in_angl0_en}="1", ATTR{scan_elements/in_angl1_en}="1", ATTR{scan_elements/in_angl2_en}="1", ATTR{scan_elements/in_timestamp_en}="1", ATTR{buffer/length}="64", ATTR{buffer/enable}="1"
+
+LABEL="lkf_hinge_end"

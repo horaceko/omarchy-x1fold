@@ -1,0 +1,65 @@
+#!/usr/bin/ash
+# Runtime part of the "lkf-bluetooth" mkinitcpio hook (see /etc/initcpio/install/lkf-bluetooth).
+# Starts D-Bus and bluetoothd in the background so the bonded keyboard reconnects while the
+# encrypt hook waits for the password, and stops them before switching to the real root.
+# Logs stay in /run/lkf-bt/ (it moves into the real system) for debugging.
+
+LKF_BT=/run/lkf-bt
+
+# Runs for every hook before udev's coldplug, the module loading and any run_hook. Start the UART
+# chain here so the ~4 s controller setup (firmware download) begins as early as possible; udev
+# would load the same modules later (0.5-1 s after /init). Concurrent loads are harmless.
+run_earlyhook() {
+    mkdir -p "$LKF_BT"
+    echo "lkf-bluetooth: early start" > /dev/kmsg
+    if [ -e /etc/lkf-bt-snoop ]; then
+        # the monitor socket needs the bluetooth module; btmon -w records the whole bringup.
+        # The capture holds the keystrokes typed at the prompt (the disk password) and the
+        # keyboard's LTK in cleartext: root-only, delete it after use.
+        modprobe -q bluetooth >/dev/null 2>&1
+        (umask 077; exec btmon -w "$LKF_BT/hci.snoop" >/dev/null 2>&1) &
+        echo $! > "$LKF_BT/btmon.pid"
+    fi
+    # In the background so plymouth/udev aren't delayed. Order matters: the GPIO controller
+    # first (else the hci_uart probe defers), idma64 before the UART so it gets DMA.
+    modprobe -a -q pinctrl_lakefield idma64 intel_lpss_pci 8250_dw hci_uart >/dev/null 2>&1 &
+}
+
+run_hook() {
+    mkdir -p /run/dbus "$LKF_BT"
+    echo "lkf-bluetooth: starting" > /dev/kmsg
+    # the UART chain is already loading (run_earlyhook); this is mostly a no-op now, but uhid,
+    # cmac and ccm are only loaded here
+    modprobe -a -q pinctrl_lakefield idma64 intel_lpss_pci 8250_dw uhid cmac ccm hci_uart \
+        >/dev/null 2>&1
+
+    dbus-daemon --config-file=/etc/lkf-bt-dbus.conf --nofork --nopidfile --nosyslog \
+        > "$LKF_BT/dbus.log" 2>&1 &
+    echo $! > "$LKF_BT/dbus.pid"
+
+    local i=0
+    while [ ! -S /run/dbus/system_bus_socket ] && [ $i -lt 50 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+
+    /usr/lib/bluetooth/bluetoothd -n -d > "$LKF_BT/bluetoothd.log" 2>&1 &
+    echo $! > "$LKF_BT/bluetoothd.pid"
+    echo "lkf-bluetooth: bluetoothd started (bus socket after ${i}x0.1 s)" > /dev/kmsg
+}
+
+run_cleanuphook() {
+    local pid
+    grep -E '^N: Name' /proc/bus/input/devices > "$LKF_BT/input-devices.txt" 2>&1
+    for pid in bluetoothd dbus; do
+        [ -f "$LKF_BT/$pid.pid" ] && kill "$(cat "$LKF_BT/$pid.pid")" 2>/dev/null
+        sleep 0.2
+    done
+    # Drop every link so the real system's bluetoothd reconnects the keyboard from scratch
+    # instead of inheriting a connection whose GATT/HID state died with this bluetoothd.
+    btmgmt --index 0 power off > "$LKF_BT/power-off.log" 2>&1
+    # SIGINT makes btmon flush and close the capture file
+    [ -f "$LKF_BT/btmon.pid" ] && kill -INT "$(cat "$LKF_BT/btmon.pid")" 2>/dev/null
+    rm -f "$LKF_BT"/*.pid /run/dbus/system_bus_socket
+    echo "lkf-bluetooth: stopped before switch_root" > /dev/kmsg
+}

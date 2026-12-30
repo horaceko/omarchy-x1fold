@@ -1,0 +1,10 @@
+#!/bin/sh
+# X1 Fold: tell the ithc driver how many panel rows are visible. Run by udev
+# (91-lkf-touch-dock.rules) on a dock change and when ithc loads. Docked, the half mode
+# shows the top 1032 rows; ithc then rescales finger Y to that area (touch-lkf, ithc-hid.c).
+# 1032 = LKF_HALF_VDISPLAY in the i915 patch = the video= option (lkf-panel-orientation.conf)
+# = the half mode in fold-lkf/fold-dock.lua; change them together.
+D=/sys/bus/platform/devices/LEN009E:00/docked
+P=/sys/module/ithc/parameters/lkf_visible_rows
+[ -r "$D" ] && [ -w "$P" ] || exit 0
+if [ "$(cat "$D")" = 1 ]; then echo 1032 > "$P"; else echo 0 > "$P"; fi

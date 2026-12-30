@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the Lakefield media driver matches the installed packages (rebuild if not)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/lkf-media/lkf-media-sync
+
+[Install]
+WantedBy=multi-user.target

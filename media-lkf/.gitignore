@@ -1,0 +1,6 @@
+# Allow-list: only what's needed to install the patched intel-media-driver is tracked.
+# Everything else here (upstream clone, build tree, tests, clips, logs) is a local byproduct.
+/*
+!/.gitignore
+!/lakefield-9840-media.patch
+!/autobuild/

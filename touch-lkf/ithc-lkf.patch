@@ -1,0 +1,468 @@
+--- a/ithc-debug.c
++++ b/ithc-debug.c
+@@ -121,6 +121,26 @@
+ 	.write = ithc_debugfs_cmd_write,
+ };
+ 
++// local debug: hex dump of 0x0000-0x001f and 0x1000-0x12ff (sysfs resource0 can't be mapped
++// while the driver owns the BAR, IO_STRICT_DEVMEM).
++static int ithc_debugfs_regs_show(struct seq_file *s, void *unused)
++{
++	struct ithc *ithc = s->private;
++	void __iomem *base = (void __iomem *)ithc->regs;
++	for (u32 o = 0; o < 0x1300; o += 0x20) {
++		if (o == 0x20)
++			o = 0x1000;
++		seq_printf(s, "%04x:", o);
++		for (u32 i = 0; i < 0x20; i += 4)
++			seq_printf(s, " %08x", readl(base + o + i));
++		seq_putc(s, '\n');
++	}
++	seq_printf(s, "rx0 received %u, rx1 received %u\n",
++		ithc->dma_rx[0].num_received, ithc->dma_rx[1].num_received);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ithc_debugfs_regs);
++
+ static void ithc_debugfs_devres_release(struct device *dev, void *res)
+ {
+ 	struct dentry **dbgm = res;
+@@ -143,6 +163,7 @@
+ 	struct dentry *cmd = debugfs_create_file("cmd", 0220, dbg, ithc, &ithc_debugfops_cmd);
+ 	if (IS_ERR(cmd))
+ 		return PTR_ERR(cmd);
++	debugfs_create_file("regs", 0400, dbg, ithc, &ithc_debugfs_regs_fops);
+ 
+ 	return 0;
+ }
+--- a/ithc.h
++++ b/ithc.h
+@@ -4,6 +4,10 @@
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
++#include <linux/dmar.h>
++#include <linux/irqdomain.h>
++#include <linux/msi.h>
++#include <asm/hw_irq.h>
+ #include <linux/hid.h>
+ #include <linux/highmem.h>
+ #include <linux/input.h>
+@@ -68,6 +72,9 @@
+ 	int irq;
+ 	struct task_struct *poll_thread;
+ 	struct timer_list idle_timer;
++	struct delayed_work rescue_work; // local hack (LKF): lost-interrupt / RX stall check
++	unsigned int rescue_ms, rescue_stalls;
++	u32 rescue_received;
+ 
+ 	struct ithc_registers __iomem *regs;
+ 	struct ithc_registers *prev_regs; // for debugging
+@@ -83,6 +90,7 @@
+ 	u32 max_rx_size;
+ 	u32 max_tx_size;
+ 	u32 legacy_touch_cfg;
++	s8 lkf_rewrite; // X1 Fold: finger rescale 0 = unchecked, 1 = ok, -1 = off (ithc-hid.c)
+ };
+ 
+ int ithc_reset(struct ithc *ithc);
+--- a/ithc-main.c
++++ b/ithc-main.c
+@@ -31,6 +31,92 @@
+ module_param_named(poll, ithc_use_polling, bool, 0);
+ MODULE_PARM_DESC(poll, "Use polling instead of interrupts");
+ 
++// local hack (X1 Fold / Lakefield): the LKF THC's MSIs carry the wrong requester id, so with
++// interrupt remapping (on by default) the IOMMU blocks them ("source-id verification failure").
++// Legacy INTx goes through the IOAPIC (verified against the IOAPIC's id), so it is not affected.
++static int ithc_use_intx = -1;
++module_param_named(intx, ithc_use_intx, int, 0);
++MODULE_PARM_DESC(intx, "Interrupt type: 1 = always legacy INTx, 0 = always MSI (no fallback), -1 = auto (default: MSI with the requester ID fix on Lakefield, falling back to INTx if the fix can't be applied or no interrupt arrives)");
++
++// local hack (X1 Fold / Lakefield): with INTx an interrupt is occasionally lost (~0.4-0.9 per
++// 1000; none seen with MSI). The RX ring then fills up (16 buffers, ~70 ms of pen data), the
++// DMA engine stalls and nothing is ever delivered again (no IRQ, no error; this is also what
++// happened after putting the keyboard on the screen). So some time after the last interrupt,
++// check the RX status: drain the ring if data is waiting (like an interrupt would), restart
++// RX if the engine stalled, and reset only if that doesn't help. Cheap: one register read
++// after each burst of input, nothing while idle.
++static int ithc_rescue_ms = -1;
++module_param_named(rescue, ithc_rescue_ms, int, 0);
++MODULE_PARM_DESC(rescue, "Check for lost interrupts/RX stalls this many ms after the last interrupt (-1 = auto: 100 on Lakefield or with INTx, 0 = off)");
++
++// local hack (X1 Fold / Lakefield): the LKF THC sends its MSIs with requester ID 01:05.0 (a
++// device that doesn't exist; seen in the IOMMU's "Blocked an interrupt request due to
++// source-id verification failure"), not 00:11.0, so interrupt remapping blocks them. MSI
++// works without the lost interrupts of INTx, so instead of turning source-ID checking off
++// for every device (intremap=nosid), make the THC's own remapping entry verify 01:05.0.
++static int ithc_msi_sid = -1;
++module_param_named(msisid, ithc_msi_sid, int, 0);
++MODULE_PARM_DESC(msisid, "Requester ID the THC's MSIs carry (-1 = auto: 0x0128 = 01:05.0 for Lakefield port 1, 0 = don't fix, use INTx)");
++
++// Private to drivers/iommu/intel/irq_remapping.c (v7.2: posted_msi/posted_vcpu bools since
++// enum irq_mode was removed). Only used after the checks in ithc_lkf_fix_msi_sid().
++struct lkf_irq_2_iommu {
++	void *iommu;
++	u16 irte_index;
++	u16 sub_handle;
++	u8 irte_mask;
++	bool posted_msi;
++	bool posted_vcpu;
++};
++struct lkf_intel_ir_data {
++	struct lkf_irq_2_iommu irq_2_iommu;
++	struct irte irte_entry;
++};
++// struct irte (include/linux/dmar.h) is the real kernel type; the cached copy sits after
++// struct irq_2_iommu, whose layout is only mirrored above (checked at runtime below).
++#define LKF_IRTE_SID_MASK 0xffffULL // high word: sid 0-15, sq 16-17, svt 18-19
++#define LKF_IRTE_SQ(h)    (((h) >> 16) & 3)
++#define LKF_IRTE_SVT(h)   (((h) >> 18) & 3)
++
++// Set the source ID the THC's interrupt remapping entry verifies. The IR domain fills its
++// cached IRTE copy (struct intel_ir_data) once at allocation and writes the hardware entry
++// from it on every activate/affinity change (request_irq, CPU hotplug, ...), so changing
++// the copy here makes request_irq() program the corrected entry. Must run again after every
++// pci_alloc_irq_vectors(). Returns 1 if fixed, 0 if nothing to do, <0 if anything looks
++// different from what we expect (then nothing is changed).
++static int ithc_lkf_fix_msi_sid(struct pci_dev *pci, int irq, u16 sid)
++{
++	BUILD_BUG_ON(sizeof(struct irte) != 16); // 128-bit IRTE: high word at bit 64
++	struct irq_domain *dom = dev_get_msi_domain(&pci->dev);
++	struct irq_data *d = dom ? irq_domain_get_irq_data(dom, irq) : NULL;
++	if (!d || !d->chip || !d->chip->name || strcmp(d->chip->name, "INTEL-IR") ||
++			!d->domain || d->domain->bus_token != DOMAIN_BUS_DMAR || !d->chip_data) {
++		pci_warn(pci, "MSI requester ID fix: no Intel interrupt remapping domain (%s)\n",
++			d && d->chip && d->chip->name ? d->chip->name : "none");
++		return -ENODEV;
++	}
++	struct lkf_intel_ir_data *ir = d->chip_data;
++	struct irte *e = &ir->irte_entry;
++	u64 high = READ_ONCE(e->high);
++	if (LKF_IRTE_SVT(high) == 0) {
++		pci_info(pci, "MSI: interrupt source-ID checking is off (intremap=nosid?), nothing to fix\n");
++		return 0;
++	}
++	if (!e->present || (high & LKF_IRTE_SID_MASK) != pci_dev_id(pci) ||
++			LKF_IRTE_SVT(high) != 1 || LKF_IRTE_SQ(high) != 0 || (high >> 20) ||
++			ir->irq_2_iommu.posted_msi || ir->irq_2_iommu.posted_vcpu ||
++			(irqd_is_activated(d) && e->vector != irqd_cfg(d)->vector)) {
++		pci_warn(pci, "MSI requester ID fix: unexpected IRTE copy (present %u high %016llx vector %u), not touching it\n",
++			e->present, high, e->vector);
++		return -EINVAL;
++	}
++	WRITE_ONCE(e->high, (high & ~0xfffffULL) | sid | (1ULL << 18)); // SVT_VERIFY_SID_SQ, SQ_ALL_16
++	pci_info(pci, "MSI: interrupt remapping entry %u now verifies requester %02x:%02x.%u (was %02x:%02x.%u)\n",
++		ir->irq_2_iommu.irte_index, sid >> 8, PCI_SLOT(sid & 0xff), PCI_FUNC(sid & 0xff),
++		pci->bus->number, PCI_SLOT(pci->devfn), PCI_FUNC(pci->devfn));
++	return 1;
++}
++
+ // Since all known devices seem to use only channel 1, by default we disable channel 0.
+ static bool ithc_use_rx0 = false;
+ module_param_named(rx0, ithc_use_rx0, bool, 0);
+@@ -97,6 +183,8 @@
+ 	// The THC automatically transitions from LTR idle to active at the start of a DMA transfer.
+ 	// It does not appear to automatically go back to idle, so we switch it back after a delay.
+ 	mod_timer(&ithc->idle_timer, jiffies + msecs_to_jiffies(ithc_idle_delay_ms));
++	if (ithc->rescue_ms)
++		mod_delayed_work(system_wq, &ithc->rescue_work, msecs_to_jiffies(ithc->rescue_ms));
+ 
+ 	bool rx0 = ithc_use_rx0 && (readl(&ithc->regs->dma_rx[0].status) & (DMA_RX_STATUS_ERROR | DMA_RX_STATUS_HAVE_DATA)) != 0;
+ 	bool rx1 = ithc_use_rx1 && (readl(&ithc->regs->dma_rx[1].status) & (DMA_RX_STATUS_ERROR | DMA_RX_STATUS_HAVE_DATA)) != 0;
+@@ -139,6 +227,48 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void ithc_rescue_work(struct work_struct *work)
++{
++	struct ithc *ithc = container_of(to_delayed_work(work), struct ithc, rescue_work);
++	// Stalled ring seen on the X1 Fold: status 0x29 (STALL/ERROR + HAVE_DATA), head == tail
++	// (full), ENABLED clear. (ENABLED alone is no indicator: it stays clear after a reset
++	// while data flows fine.)
++	u32 st = readl(&ithc->regs->dma_rx[1].status);
++	if (!(st & (DMA_RX_STATUS_ERROR | DMA_RX_STATUS_HAVE_DATA)))
++		return; // nothing pending
++	// Keep the interrupt thread out while we look at the ring.
++	disable_irq(ithc->irq);
++	st = readl(&ithc->regs->dma_rx[1].status);
++	u8 head = readb(&ithc->regs->dma_rx[1].head), tail = readb(&ithc->regs->dma_rx[1].tail);
++	u32 before = ithc->dma_rx[1].num_received;
++	bool stalled = st & DMA_RX_STATUS_ERROR;
++	if (stalled && ithc->rescue_stalls && before == ithc->rescue_received) {
++		// Still stalled and nothing received since the last attempt: full RX re-init.
++		dev_warn(&ithc->pci->dev, "RX DMA still stalled (status %08x, head %02x tail %02x), resetting\n",
++			st, head, tail);
++		ithc_reset(ithc);
++		ithc_process(ithc);
++	} else if (st & (DMA_RX_STATUS_ERROR | DMA_RX_STATUS_HAVE_DATA)) {
++		// Read out the ring like an interrupt would; a full ring is what stops the DMA.
++		dev_info_ratelimited(&ithc->pci->dev, "%s, draining RX (status %08x, head %02x tail %02x)\n",
++			stalled ? "RX DMA stalled" : "lost interrupt", st, head, tail);
++		ithc_process(ithc);
++		if (stalled) {
++			// Restart the RX engine (enable bit off/on).
++			bitsb(&ithc->regs->dma_rx[1].control, DMA_RX_CONTROL_ENABLE, 0);
++			bitsb_set(&ithc->regs->dma_rx[1].control, DMA_RX_CONTROL_ENABLE);
++		}
++		dev_dbg(&ithc->pci->dev, "drained %u buffers, status now %08x\n",
++			ithc->dma_rx[1].num_received - before, readl(&ithc->regs->dma_rx[1].status));
++	}
++	// Check again shortly while it was stalled, in case the drain wasn't enough.
++	ithc->rescue_stalls = stalled ? ithc->rescue_stalls + 1 : 0;
++	ithc->rescue_received = ithc->dma_rx[1].num_received;
++	if (stalled && ithc->rescue_stalls < 4)
++		mod_delayed_work(system_wq, &ithc->rescue_work, msecs_to_jiffies(200));
++	enable_irq(ithc->irq);
++}
++
+ static int ithc_poll_thread(void *arg)
+ {
+ 	struct ithc *ithc = arg;
+@@ -239,6 +369,8 @@
+ 		CHECK(kthread_stop, ithc->poll_thread);
+ 	if (ithc->irq >= 0)
+ 		disable_irq(ithc->irq);
++	if (ithc->rescue_ms)
++		cancel_delayed_work_sync(&ithc->rescue_work);
+ 	if (ithc->use_quickspi)
+ 		ithc_quickspi_exit(ithc);
+ 	else
+@@ -266,7 +398,13 @@
+ 	pci_set_drvdata(pci, NULL);
+ }
+ 
+-static int ithc_start(struct pci_dev *pci)
++static int ithc_start(struct pci_dev *pci); // also the devres group id
++
++// Set once MSI was found not to deliver interrupts, so a resume doesn't try it again.
++static bool ithc_msi_broken;
++
++// *msi_stalled is set if the device never answered over MSI (so INTx is worth a try).
++static int ithc_start_once(struct pci_dev *pci, bool *msi_stalled)
+ {
+ 	pci_dbg(pci, "starting\n");
+ 	if (pci_get_drvdata(pci)) {
+@@ -296,12 +434,38 @@
+ 	CHECK_RET(pci_set_power_state, pci, PCI_D0);
+ 	ithc->regs = pcim_iomap_table(pci)[0];
+ 
+-	// Allocate IRQ.
++	bool lkf = pci->device == PCI_DEVICE_ID_INTEL_THC_LKF_PORT1 ||
++		pci->device == PCI_DEVICE_ID_INTEL_THC_LKF_PORT2;
++
++	int msi_sid = ithc_msi_sid >= 0 ? ithc_msi_sid
++		: pci->device == PCI_DEVICE_ID_INTEL_THC_LKF_PORT1 ? 0x0128 : 0;
++
++	// Allocate IRQ. Lakefield: MSI with the requester ID fix if possible, else INTx.
++	bool intx = ithc_use_intx > 0 || (ithc_use_intx < 0 && (ithc_msi_broken || (lkf && !msi_sid)));
++	bool msi_fixed = false;
+ 	if (!ithc_use_polling) {
+-		CHECK_RET(pci_alloc_irq_vectors, pci, 1, 1, PCI_IRQ_MSI | PCI_IRQ_MSIX);
+-		ithc->irq = CHECK(pci_irq_vector, pci, 0);
+-		if (ithc->irq < 0)
+-			return ithc->irq;
++		if (!intx) {
++			CHECK_RET(pci_alloc_irq_vectors, pci, 1, 1, PCI_IRQ_MSI | PCI_IRQ_MSIX);
++			ithc->irq = CHECK(pci_irq_vector, pci, 0);
++			if (ithc->irq < 0)
++				return ithc->irq;
++			if (lkf && msi_sid) {
++				int r = ithc_lkf_fix_msi_sid(pci, ithc->irq, msi_sid);
++				msi_fixed = r > 0;
++				if (r < 0 && ithc_use_intx < 0) {
++					pci_warn(pci, "falling back to legacy INTx\n");
++					pci_free_irq_vectors(pci);
++					intx = true;
++				}
++			}
++		}
++		if (intx) {
++			pci_info(pci, "using legacy INTx instead of MSI\n");
++			CHECK_RET(pci_alloc_irq_vectors, pci, 1, 1, PCI_IRQ_INTX);
++			ithc->irq = CHECK(pci_irq_vector, pci, 0);
++			if (ithc->irq < 0)
++				return ithc->irq;
++		}
+ 	}
+ 
+ 	// Initialize THC and touch device.
+@@ -316,6 +480,10 @@
+ 	CHECK_RET(ithc_dma_tx_init, ithc);
+ 
+ 	timer_setup(&ithc->idle_timer, ithc_idle_timer_callback, 0);
++	INIT_DELAYED_WORK(&ithc->rescue_work, ithc_rescue_work);
++	// Needs an IRQ to keep out (not with polling, which checks the status anyway).
++	ithc->rescue_ms = ithc_use_polling || ithc->irq < 0 ? 0
++		: ithc_rescue_ms >= 0 ? ithc_rescue_ms : intx || lkf ? 100 : 0;
+ 
+ 	// Add ithc_stop() callback AFTER setting up DMA buffers, so that polling/irqs/DMA are
+ 	// disabled BEFORE the buffers are freed.
+@@ -332,8 +500,22 @@
+ 			return err;
+ 		}
+ 	} else {
+-		CHECK_RET(devm_request_threaded_irq, &pci->dev, ithc->irq, NULL,
+-			ithc_interrupt_thread, IRQF_TRIGGER_HIGH | IRQF_ONESHOT, DEVNAME, ithc);
++		irq_handler_t hard = NULL;
++		unsigned long oneshot = IRQF_ONESHOT;
++		CHECK_RET(devm_request_threaded_irq, &pci->dev, ithc->irq, hard,
++			ithc_interrupt_thread,
++			// INTx: keep the ACPI trigger type (level, active low)
++			(intx ? 0 : IRQF_TRIGGER_HIGH) | oneshot, DEVNAME, ithc);
++		// request_irq() already rewrote the IRTE from the patched copy; do it once more
++		// explicitly (an affinity set with the unchanged mask rewrites it) to be sure.
++		if (msi_fixed) {
++			cpumask_var_t mask;
++			if (alloc_cpumask_var(&mask, GFP_KERNEL)) {
++				cpumask_copy(mask, irq_data_get_affinity_mask(irq_get_irq_data(ithc->irq)));
++				CHECK(irq_set_affinity, ithc->irq, mask);
++				free_cpumask_var(mask);
++			}
++		}
+ 	}
+ 
+ 	if (ithc_use_rx0)
+@@ -343,7 +525,12 @@
+ 
+ 	// hid_add_device() can only be called after irq/polling is started and DMA is enabled,
+ 	// because it calls ithc_hid_parse() which reads the report descriptor via DMA.
+-	CHECK_RET(hid_add_device, ithc->hid.dev);
++	int r = hid_add_device(ithc->hid.dev);
++	if (r) {
++		pci_err(pci, "hid_add_device failed: %d\n", r);
++		*msi_stalled = r == -ETIMEDOUT && !intx && !ithc_use_polling && ithc->irq >= 0;
++		return r;
++	}
+ 
+ 	CHECK(ithc_debug_init_device, ithc);
+ 
+@@ -353,6 +540,22 @@
+ 	return 0;
+ }
+ 
++// If the descriptor read times out over MSI, the interrupts probably never arrive (e.g. the
++// requester ID fix is ineffective on this firmware/kernel): tear everything down and start
++// again with legacy INTx, once.
++static int ithc_start(struct pci_dev *pci)
++{
++	bool msi_stalled = false;
++	int r = ithc_start_once(pci, &msi_stalled);
++	if (!r || !msi_stalled || ithc_use_intx >= 0)
++		return r;
++	pci_warn(pci, "no response over MSI, falling back to legacy INTx\n");
++	devres_release_group(&pci->dev, ithc_start); // IRQ, DMA, HID, drvdata (not the vectors)
++	pci_free_irq_vectors(pci);
++	ithc_msi_broken = true;
++	return ithc_start_once(pci, &msi_stalled);
++}
++
+ static int ithc_probe(struct pci_dev *pci, const struct pci_device_id *id)
+ {
+ 	pci_dbg(pci, "device probe\n");
+--- a/ithc-hid.c
++++ b/ithc-hid.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
+ 
+ #include "ithc.h"
++#include <linux/unaligned.h>
+ 
+ static int ithc_hid_start(struct hid_device *hdev) { return 0; }
+ static void ithc_hid_stop(struct hid_device *hdev) { }
+@@ -94,6 +95,79 @@
+ // cast away the const to avoid a compiler warning...
+ #define NOCONST(x) ((void *)x)
+ 
++// X1 Fold specific (local hack): while the keyboard lies on the lower screen half, only the top
++// `lkf_visible_rows` of the 2048 panel rows are shown. Hyprland can't map touch to a sub-area,
++// so finger Y is rescaled in the raw report (set by udev from the dock state, see
++// touch-lkf/lkf-touch-dock; must match the half mode and fold-dock.lua). hidraw sees the
++// rewritten report too.
++static unsigned int lkf_visible_rows;
++module_param_named(lkf_visible_rows, lkf_visible_rows, uint, 0644);
++MODULE_PARM_DESC(lkf_visible_rows, "X1 Fold: touch area shown is the top N of 2048 panel rows"
++	" (0 = off; set by udev from the dock state; must match the half mode and the pen active area"
++	" in fold-dock.lua)");
++
++#define LKF_FINGER_REPORT 12
++#define LKF_FINGER_SIZE 40 // report id + 39 bytes
++#define LKF_FINGER_YMAX 10812
++
++// Enable the rewrite only for the Wacom digitizer with the report layout this code knows.
++// Needs hdev->report_enum, which hid_open_report() fills when the HID driver probes (not at
++// hid_parse_report() time), so this runs from the first input report after HID_STAT_PARSED.
++// Sets lkf_rewrite to 1 (ok) or -1 (disabled).
++static void lkf_check_report(struct ithc *ithc)
++{
++	struct hid_device *hdev = ithc->hid.dev;
++	struct hid_report *rep;
++	bool ok, have_y = false;
++
++	ithc->lkf_rewrite = -1;
++	if (hdev->vendor != 0x056a || hdev->product != 0x5102)
++		return;
++	rep = hdev->report_enum[HID_INPUT_REPORT].report_id_hash[LKF_FINGER_REPORT];
++	// report->size is in bits and does not include the report id byte
++	ok = rep && rep->size == (LKF_FINGER_SIZE - 1) * 8;
++	for (unsigned int i = 0; ok && i < rep->maxfield; i++) {
++		struct hid_field *f = rep->field[i];
++		for (unsigned int j = 0; j < f->maxusage; j++) {
++			if (f->usage[j].hid != HID_GD_Y)
++				continue;
++			have_y = true;
++			if (f->logical_maximum != LKF_FINGER_YMAX || f->report_size != 16)
++				ok = false;
++		}
++	}
++	if (!ok || !have_y) {
++		pci_warn(ithc->pci, "lkf_visible_rows: unexpected finger report layout, disabled\n");
++		return;
++	}
++	ithc->lkf_rewrite = 1;
++}
++
++// Report 12: id, 2 header bytes, 5 contacts x 7 bytes (flags, u16 id, u16 X, u16 Y), u16 scan time.
++static void lkf_rescale_fingers(struct ithc *ithc, u8 *buf, u32 size)
++{
++	unsigned int rows = READ_ONCE(lkf_visible_rows);
++	u32 limit;
++
++	if (ithc->lkf_rewrite < 0 || rows < 1 || rows > 2047 || size != LKF_FINGER_SIZE ||
++	    buf[0] != LKF_FINGER_REPORT)
++		return;
++	if (!ithc->lkf_rewrite && (ithc->hid.dev->status & HID_STAT_PARSED))
++		lkf_check_report(ithc);
++	if (ithc->lkf_rewrite <= 0)
++		return; // disabled, or the HID driver hasn't parsed the descriptor yet
++	limit = (u32)LKF_FINGER_YMAX * rows / 2048;
++	for (int k = 0; k < 5; k++) {
++		u8 *c = buf + 3 + 7 * k;
++		u32 y = get_unaligned_le16(c + 5);
++		if (y > limit) {
++			c[0] &= ~1; // under the keyboard: becomes a lift
++			continue;
++		}
++		put_unaligned_le16(min(y * 2048 / rows, (u32)LKF_FINGER_YMAX), c + 5);
++	}
++}
++
+ void ithc_hid_process_data(struct ithc *ithc, struct ithc_data *d)
+ {
+ 	WARN_ON(!ithc->hid.dev);
+@@ -112,6 +186,7 @@
+ 	case ITHC_DATA_REPORT_DESCRIPTOR:
+ 		// Response to the report descriptor request sent by ithc_hid_parse().
+ 		CHECK(hid_parse_report, ithc->hid.dev, NOCONST(d->data), d->size);
++		ithc->lkf_rewrite = 0; // checked lazily once the HID driver has parsed it
+ 		WRITE_ONCE(ithc->hid.parse_done, true);
+ 		wake_up(&ithc->hid.wait_parse);
+ 		return;
+@@ -119,6 +194,7 @@
+ 	case ITHC_DATA_INPUT_REPORT:
+ 	{
+ 		// Standard HID input report.
++		lkf_rescale_fingers(ithc, (u8 *)d->data, d->size);
+ 		int r = hid_input_report(ithc->hid.dev, HID_INPUT_REPORT, NOCONST(d->data), d->size, 1);
+ 		if (r < 0) {
+ 			pci_warn(ithc->pci, "hid_input_report failed with %i (size %u, report ID 0x%02x)\n",

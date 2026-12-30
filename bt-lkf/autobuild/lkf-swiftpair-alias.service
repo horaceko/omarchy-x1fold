@@ -1,0 +1,13 @@
+[Unit]
+Description=Name Swift Pair Bluetooth devices (e.g. the X1 Fold keyboard) for device pickers
+Documentation=https://github.com/horaceko/omarchy-x1fold
+After=dbus.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/lkf-bt/lkf-swiftpair-alias
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

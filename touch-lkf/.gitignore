@@ -1,0 +1,13 @@
+# Allow-list: only what's needed to install touch/pen support is tracked. Everything else
+# here (upstream ithc copies, build output, test scripts and their logs) is a local
+# byproduct of development.
+/*
+!/.gitignore
+!/ithc-lkf.patch
+!/setup.sh
+!/lkf-touch-reprobe
+!/lkf-touch-reprobe.service
+!/90-lkf-touch.rules
+!/lkf-touch-dock
+!/91-lkf-touch-dock.rules
+!/README.md

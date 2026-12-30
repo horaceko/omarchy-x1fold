@@ -1,0 +1,12 @@
+[Unit]
+Description=Build patched intel_ishtp_eclite (X1 Fold battery) for kernel %i
+Documentation=https://github.com/horaceko/omarchy-x1fold
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/lkf-ish/lkf-ish-build %i
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min

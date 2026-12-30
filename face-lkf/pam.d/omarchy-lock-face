@@ -1,0 +1,9 @@
+#%PAM-1.0
+# LKF face unlock for the Omarchy lock screen (face-lkf/setup.sh); used by the patched lock plugin
+# pam_echo: Omarchy counts an attempt as having reached the device only if PAM sends a non-error
+# message; without it a scan that finds no face looks like an unreachable reader (backoff, then
+# the "unavailable" icon)
+auth       optional     pam_echo.so Scanning face
+auth       optional     pam_exec.so quiet /usr/local/lib/lkf-face/lkf-ir-emitter --on
+auth       required     pam_howdy.so
+account    include      system-local-login

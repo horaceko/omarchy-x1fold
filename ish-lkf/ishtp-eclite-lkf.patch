@@ -1,0 +1,413 @@
+--- a/ishtp_eclite.c
++++ b/ishtp_eclite.c
+@@ -12,9 +12,12 @@
+ #include <linux/errno.h>
+ #include <linux/intel-ish-client-if.h>
+ #include <linux/kernel.h>
++#include <linux/kfifo.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/power_supply.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/suspend.h>
+ #include <linux/types.h>
+ #include <linux/uuid.h>
+@@ -33,7 +36,11 @@
+ #define ECL_CL_RX_RING_SIZE	16
+ #define ECL_CL_TX_RING_SIZE	8
+ 
+-#define ECL_DATA_OPR_BUFLEN	384
++/*
++ * local hack: was 384 (Elkhart Lake). Lakefield's DAOR region is 0x1A8 bytes and
++ * its battery info block (BAIF/SBFC..., read by BAT1._BIF/_BIX) is at 0x186-0x195.
++ */
++#define ECL_DATA_OPR_BUFLEN	0x1A8
+ #define ECL_EVENTS_NOTIFY	333
+ 
+ #define cmd_opr_offsetof(element)	offsetof(struct opregion_cmd, element)
+@@ -80,13 +87,34 @@
+ 	struct ishtp_fw_client *fw_client;
+ 	struct ishtp_cl_rb *rb;
+ 	struct acpi_device *adev;
+-	unsigned int dsm_event_id;
++	/*
++	 * local hack: queue of pending firmware events. Upstream keeps only the
++	 * last event id, so a burst (plug/unplug: 0x11 power source, 0x03 battery,
++	 * 0x0C UCSI) ran one _DSM and dropped the rest; a lost UCSI event left the
++	 * Type-C charger "online" in UPower. Every event means "re-read this
++	 * state", so an id that is already waiting is not queued again (a plug
++	 * sends 0x11 six times, each _DSM sleeps 500 ms, plus ~20 x 0x0C).
++	 */
++	DECLARE_KFIFO(dsm_events, u8, 32);
++	DECLARE_BITMAP(dsm_pending, 256);
++	spinlock_t dsm_events_lock;
+ 	unsigned int ish_link_ready;
+ 	unsigned int ish_read_done;
+ 	unsigned int acpi_init_done;
+ 	wait_queue_head_t read_wait;
+ 	struct work_struct event_work;
+ 	struct work_struct reset_work;
++	/* local hack: lid/AC resync after resume, see ecl_resync_work() */
++	struct delayed_work resync_work;
++	unsigned int resync_tries;
++	/*
++	 * local hack: set from the PM suspend callback until resume. ACPI's
++	 * LPS0 _DSM (screen off/on) touches the opregions while the ISH is in
++	 * D0i3, and every access would wait out the 2 s read timeout.
++	 */
++	bool suspended;
++	/* local hack: set on remove, nothing may be queued after it */
++	bool removing;
+ 	/* lock for opregion context */
+ 	struct mutex lock;
+ 
+@@ -105,6 +133,26 @@
+ 	GUID_INIT(0x91d936a7, 0x1f01, 0x49c6, 0xa6,
+ 		  0xb4, 0x72, 0xf0, 0x0a, 0xd8, 0xd8, 0xa5);
+ 
++/*
++ * local hack: the handlers return acpi_status, not errnos (upstream passed
++ * raw negative errnos through).
++ */
++static acpi_status ecl_errno_to_acpi(int err)
++{
++	switch (err) {
++	case 0:
++		return AE_OK;
++	case -ETIMEDOUT:
++		return AE_TIME;
++	case -EINVAL:
++		return AE_BAD_PARAMETER;
++	case -ENOMEM:
++		return AE_NO_MEMORY;
++	default:
++		return AE_ERROR;
++	}
++}
++
+ /**
+  * ecl_ish_cl_read() - Read data from eclite FW
+  *
+@@ -153,7 +201,7 @@
+ 	if (!rv) {
+ 		dev_err(cl_data_to_dev(opr_dev),
+ 			"[ish_rd] No response from firmware\n");
+-		return -EIO;
++		return -ETIMEDOUT;
+ 	}
+ 
+ 	return 0;
+@@ -216,6 +264,15 @@
+ 
+ 	opr_dev = (struct ishtp_opregion_dev *)region_context;
+ 
++	/*
++	 * local hack: the ISH is suspended (LPS0 _DSM runs between our suspend
++	 * and resume callbacks); fail at once instead of timing out. AE_ERROR
++	 * just aborts the AML method; AE_NOT_EXIST/AE_NOT_IMPLEMENTED make
++	 * ACPICA log an extra "region not available" error.
++	 */
++	if (READ_ONCE(opr_dev->suspended))
++		return AE_ERROR;
++
+ 	mutex_lock(&opr_dev->lock);
+ 
+ 	cmd = &opr_dev->opr_context.cmd_area;
+@@ -225,9 +282,9 @@
+ 		cmd->command = (u32)*value64;
+ 
+ 		if (cmd->command == ECL_ISH_READ)
+-			status =  ecl_ish_cl_read(opr_dev);
++			status = ecl_errno_to_acpi(ecl_ish_cl_read(opr_dev));
+ 		else if (cmd->command == ECL_ISH_WRITE)
+-			status = ecl_ish_cl_write(opr_dev);
++			status = ecl_errno_to_acpi(ecl_ish_cl_write(opr_dev));
+ 		else
+ 			status = AE_ERROR;
+ 		break;
+@@ -290,6 +347,12 @@
+ 
+ 	/* Find ECLite device and save reference */
+ 	adev = acpi_dev_get_first_match_dev("INTC1035", NULL, -1);
++	/*
++	 * local hack: Lakefield firmware (ThinkPad X1 Fold Gen 1) names the same
++	 * EC-Lite device "INT3538" (same ISHTP client, _DSM GUID and opregions).
++	 */
++	if (!adev)
++		adev = acpi_dev_get_first_match_dev("INT3538", NULL, -1);
+ 	if (!adev) {
+ 		dev_err(cl_data_to_dev(opr_dev), "eclite ACPI device not found\n");
+ 		return -ENODEV;
+@@ -346,26 +409,119 @@
+ 	opr_dev->acpi_init_done = false;
+ }
+ 
++/*
++ * local hack: Lakefield firmware never does Notify(\_SB.AC): its _PSR returns a
++ * hard-coded 1 until the EC-Lite is up, and the AC connect/disconnect _DSM events
++ * only update PWRS. Without a uevent, UPower keeps the AC state it read first
++ * ("on AC", so the battery shows as charging). The ACPI AC and battery drivers
++ * re-evaluate on every property read, so announcing a change is enough.
++ */
++static void ecl_power_supplies_changed(void)
++{
++	static const char * const names[] = { "AC", "BAT1" };
++	struct power_supply *psy;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		psy = power_supply_get_by_name(names[i]);
++		if (psy) {
++			power_supply_changed(psy);
++			power_supply_put(psy);
++		}
++	}
++}
++
++/*
++ * local hack: while "suspended" every opregion access fails fast, and that
++ * window is wider than the LPS0 _DSM calls it is meant for: the ishtp bus only
++ * has suspend/resume (no late/noirq) callbacks, so ACPI work done in between
++ * fails too. \_SB.LID0.UNLS refreshes the cached lid state (LLDS) through
++ * ECLC/ECLR and then does Notify(LID0, 0x80); when it ran in that window LLDS
++ * stayed "closed", logind never saw "Lid opened" and suspended again after
++ * every wake. AC's _PSR failed the same way. So after resume, once the ISH
++ * answers, re-run UNLS and tell the power supply core to re-read AC/BAT1.
++ */
++#define ECL_RESYNC_DELAY_MS	500
++#define ECL_RESYNC_RETRY_MS	1000
++#define ECL_RESYNC_MAX_TRIES	5
++
++static void ecl_resync_work(struct work_struct *work)
++{
++	struct ishtp_opregion_dev *opr_dev =
++		container_of(work, struct ishtp_opregion_dev, resync_work.work);
++	acpi_status status = AE_OK;
++	acpi_handle handle;
++
++	if (READ_ONCE(opr_dev->removing) || READ_ONCE(opr_dev->suspended) ||
++	    !opr_dev->acpi_init_done)
++		return;
++
++	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.LID0.UNLS", &handle)))
++		status = acpi_evaluate_object(handle, NULL, NULL, NULL);
++
++	if (ACPI_FAILURE(status)) {
++		if (++opr_dev->resync_tries < ECL_RESYNC_MAX_TRIES) {
++			schedule_delayed_work(&opr_dev->resync_work,
++					      msecs_to_jiffies(ECL_RESYNC_RETRY_MS));
++		} else {
++			dev_warn(cl_data_to_dev(opr_dev),
++				 "lid resync after resume failed: %s\n",
++				 acpi_format_exception(status));
++		}
++		return;
++	}
++
++	ecl_power_supplies_changed();
++}
++
+ static void ecl_acpi_invoke_dsm(struct work_struct *work)
+ {
+ 	struct ishtp_opregion_dev *opr_dev;
+ 	union acpi_object *obj;
++	unsigned long flags;
++	unsigned int n;
++	u8 event;
+ 
+ 	opr_dev = container_of(work, struct ishtp_opregion_dev, event_work);
+-	if (!opr_dev->acpi_init_done)
+-		return;
+ 
+-	obj = acpi_evaluate_dsm(opr_dev->adev->handle, &ecl_acpi_guid, 0,
+-				opr_dev->dsm_event_id, NULL);
+-	if (!obj) {
+-		dev_warn(cl_data_to_dev(opr_dev), "_DSM fn call failed\n");
+-		return;
+-	}
++	/*
++	 * local hack: run every queued event, in order. While suspended leave
++	 * them queued (a _DSM would fail inside the fail-fast window and the
++	 * event would be lost); resume clears the flag and then schedules this
++	 * work again, so a check that races with the clear is picked up there.
++	 */
++	for (;;) {
++		if (READ_ONCE(opr_dev->suspended))
++			return;
++
++		spin_lock_irqsave(&opr_dev->dsm_events_lock, flags);
++		n = kfifo_out(&opr_dev->dsm_events, &event, 1);
++		if (n)
++			__clear_bit(event, opr_dev->dsm_pending);
++		spin_unlock_irqrestore(&opr_dev->dsm_events_lock, flags);
++		if (!n)
++			break;
+ 
+-	dev_dbg(cl_data_to_dev(opr_dev), "Exec DSM function code: %d success\n",
+-		opr_dev->dsm_event_id);
++		if (!opr_dev->acpi_init_done)
++			continue;
+ 
+-	ACPI_FREE(obj);
++		obj = acpi_evaluate_dsm(opr_dev->adev->handle, &ecl_acpi_guid, 0,
++					event, NULL);
++		if (!obj) {
++			dev_warn(cl_data_to_dev(opr_dev),
++				 "_DSM fn %d call failed\n", event);
++			continue;
++		}
++
++		dev_dbg(cl_data_to_dev(opr_dev),
++			"Exec DSM function code: %d success\n", event);
++
++		ACPI_FREE(obj);
++
++		/* local hack: 1 = AC connected, 2 = AC disconnected, 3 = battery status */
++		if (event >= 1 && event <= 3)
++			ecl_power_supplies_changed();
++	}
+ }
+ 
+ static void ecl_ish_process_rx_data(struct ishtp_opregion_dev *opr_dev)
+@@ -394,11 +550,28 @@
+ {
+ 	struct ecl_message_header *header =
+ 		(struct ecl_message_header *)opr_dev->rb->buffer.data;
++	u8 event = header->event;
++	unsigned long flags;
++	bool queued = true;
+ 
+ 	dev_dbg(cl_data_to_dev(opr_dev),
+ 		"[ish_ev] Evt received: %8x\n", header->event);
+ 
+-	opr_dev->dsm_event_id = header->event;
++	/* local hack: queue instead of overwriting a still-pending event */
++	spin_lock_irqsave(&opr_dev->dsm_events_lock, flags);
++	if (opr_dev->removing) {
++		spin_unlock_irqrestore(&opr_dev->dsm_events_lock, flags);
++		return;
++	}
++	if (!test_bit(event, opr_dev->dsm_pending)) {
++		queued = kfifo_put(&opr_dev->dsm_events, event);
++		if (queued)
++			__set_bit(event, opr_dev->dsm_pending);
++	}
++	spin_unlock_irqrestore(&opr_dev->dsm_events_lock, flags);
++	if (!queued)
++		dev_warn(cl_data_to_dev(opr_dev),
++			 "[ish_ev] event queue full, dropped %x\n", event);
+ 	schedule_work(&opr_dev->event_work);
+ }
+ 
+@@ -572,8 +745,11 @@
+ 	opr_dev->cl_device = cl_device;
+ 
+ 	init_waitqueue_head(&opr_dev->read_wait);
++	INIT_KFIFO(opr_dev->dsm_events);
++	spin_lock_init(&opr_dev->dsm_events_lock);
+ 	INIT_WORK(&opr_dev->event_work, ecl_acpi_invoke_dsm);
+ 	INIT_WORK(&opr_dev->reset_work, ecl_ishtp_cl_reset_handler);
++	INIT_DELAYED_WORK(&opr_dev->resync_work, ecl_resync_work);
+ 
+ 	/* Initialize ish client device */
+ 	rv = ecl_ishtp_cl_init(ecl_ishtp_cl);
+@@ -606,6 +782,9 @@
+ 	/* Reprobe devices depending on ECLite - battery, fan, etc. */
+ 	acpi_dev_clear_dependencies(opr_dev->adev);
+ 
++	/* local hack: AC's _PSR is real only from now on, announce it */
++	ecl_power_supplies_changed();
++
+ 	return 0;
+ 
+ err_put:
+@@ -624,17 +803,32 @@
+ 	struct ishtp_opregion_dev *opr_dev =
+ 		ishtp_get_client_data(ecl_ishtp_cl);
+ 
++	unsigned long flags;
++
++	/* local hack: stop queueing events and resets */
++	spin_lock_irqsave(&opr_dev->dsm_events_lock, flags);
++	opr_dev->removing = true;
++	spin_unlock_irqrestore(&opr_dev->dsm_events_lock, flags);
++
+ 	if (opr_dev->acpi_init_done)
+ 		acpi_opregion_deinit(opr_dev);
+ 
+-	acpi_dev_put(opr_dev->adev);
+-
+ 	ishtp_set_connection_state(ecl_ishtp_cl, ISHTP_CL_DISCONNECTING);
+ 	ishtp_cl_disconnect(ecl_ishtp_cl);
+-	ecl_ishtp_cl_deinit(ecl_ishtp_cl);
+ 
++	/* the work items use adev and the client: finish them before freeing */
+ 	cancel_work_sync(&opr_dev->reset_work);
+ 	cancel_work_sync(&opr_dev->event_work);
++	cancel_delayed_work_sync(&opr_dev->resync_work);
++
++	spin_lock_irqsave(&opr_dev->dsm_events_lock, flags);
++	kfifo_reset(&opr_dev->dsm_events);
++	bitmap_zero(opr_dev->dsm_pending, 256);
++	spin_unlock_irqrestore(&opr_dev->dsm_events_lock, flags);
++
++	acpi_dev_put(opr_dev->adev);
++
++	ecl_ishtp_cl_deinit(ecl_ishtp_cl);
+ }
+ 
+ static int ecl_ishtp_cl_reset(struct ishtp_cl_device *cl_device)
+@@ -643,7 +837,8 @@
+ 	struct ishtp_opregion_dev *opr_dev =
+ 		ishtp_get_client_data(ecl_ishtp_cl);
+ 
+-	schedule_work(&opr_dev->reset_work);
++	if (!READ_ONCE(opr_dev->removing))
++		schedule_work(&opr_dev->reset_work);
+ 
+ 	return 0;
+ }
+@@ -655,6 +850,16 @@
+ 	struct ishtp_opregion_dev *opr_dev =
+ 		ishtp_get_client_data(ecl_ishtp_cl);
+ 
++	/*
++	 * local hack: LPS0 _DSM fn 3 (screen off) runs after this callback
++	 * (acpi_s2idle_prepare_late, after dpm_suspend_late) and fn 4 (screen
++	 * on) before resume (restore_early, before dpm_resume_noirq). Set the
++	 * flag before the s2idle (target state S0) early return.
++	 */
++	WRITE_ONCE(opr_dev->suspended, true);
++	/* the resync work must not run into this suspend window */
++	cancel_delayed_work_sync(&opr_dev->resync_work);
++
+ 	if (acpi_target_system_state() == ACPI_STATE_S0)
+ 		return 0;
+ 
+@@ -666,6 +871,25 @@
+ 
+ static int ecl_ishtp_cl_resume(struct device *device)
+ {
++	struct ishtp_cl_device *cl_device = ishtp_dev_to_cl_device(device);
++	struct ishtp_cl *ecl_ishtp_cl = ishtp_get_drvdata(cl_device);
++	struct ishtp_opregion_dev *opr_dev =
++		ishtp_get_client_data(ecl_ishtp_cl);
++
++	/* local hack: opregion accesses may talk to the ISH again */
++	WRITE_ONCE(opr_dev->suspended, false);
++
++	/*
++	 * local hack: run the events deferred while suspended, and resync the
++	 * lid and AC state once the ISH has had time to come back
++	 */
++	opr_dev->resync_tries = 0;
++	if (!READ_ONCE(opr_dev->removing)) {
++		schedule_work(&opr_dev->event_work);
++		schedule_delayed_work(&opr_dev->resync_work,
++				      msecs_to_jiffies(ECL_RESYNC_DELAY_MS));
++	}
++
+ 	/* A reset is expected to call after an Sx. At this point
+ 	 * we are not sure if the link is up or not to restore anything,
+ 	 * so do nothing in resume path

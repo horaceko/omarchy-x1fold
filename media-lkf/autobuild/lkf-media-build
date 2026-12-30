@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Build and install the Lakefield-patched intel-media-driver (VA-API iHD) for the installed
+# intel-media-driver package version.
+#   lkf-media-build               build + verify + install to /usr/local/lib/lkf-media/dri
+#   lkf-media-build --no-install  build + verify only, prints the driver path
+# Clones the matching upstream tag, applies the patch, builds Gen11 support only (the other
+# generations are irrelevant on this machine and would triple the build time). On failure
+# nothing is installed; apps then fall back to software decoding.
+set -euo pipefail
+
+INSTALL=1; [[ ${1:-} == --no-install ]] && INSTALL=0
+LIBDIR=$(dirname "$(readlink -f "$0")")
+PATCH="$LIBDIR/lakefield-9840-media.patch"
+DEST=/usr/local/lib/lkf-media/dri/iHD_drv_video.so
+STAMP=/usr/local/lib/lkf-media/built-for
+CACHE=${LKF_CACHE:-/var/cache/lkf-media}
+# whom to notify: LKF_USER from /etc/lkf/config (written by setup.sh); LKF_NOTIFY_USER
+# overrides; neither set = no desktop notification (the journal still has the failure)
+if [[ -r /etc/lkf/config ]]; then . /etc/lkf/config; fi
+USER_NOTIFY=${LKF_NOTIFY_USER:-${LKF_USER:-}}
+RENDER_NODE=/dev/dri/renderD128
+
+log() { echo "lkf-media: $*"; }
+notify() { # best effort desktop notification to the user's session
+	[[ $EUID -eq 0 && -n $USER_NOTIFY ]] || return 0
+	systemd-run --quiet --machine="$USER_NOTIFY@.host" --user --collect \
+		notify-send -a "Lakefield media driver" "$1" "$2" >/dev/null 2>&1 || true
+}
+fail() { log "FAILED: $*"; notify "Video driver rebuild failed" "$*. Videos will be decoded in software. See: journalctl -t lkf-media-build"; exit 1; }
+trap 'fail "unexpected error at line $LINENO"' ERR
+
+[[ -f $PATCH ]] || fail "patch missing: $PATCH"
+pkgs=$(pacman -Q intel-media-driver intel-gmmlib libva 2>&1) || fail "package query failed: $pkgs"
+VERSIONS=$(tr '\n' ' ' <<< "$pkgs")
+PKGVER=$(awk '$1 == "intel-media-driver" {print $2}' <<< "$pkgs")
+UPSTREAM=${PKGVER#*:}; UPSTREAM=${UPSTREAM%-*}   # 1:26.2.4-1 -> 26.2.4
+TAG="intel-media-$UPSTREAM"
+log "building for: $VERSIONS(tag $TAG)"
+
+# Omarchy masks the *-wait-online services, so network-online.target doesn't mean the
+# network is up (at boot the first lookups fail). Wait for DNS ourselves.
+for ((i = 0; i < 120; i++)); do
+	getent hosts github.com >/dev/null 2>&1 && break
+	(( i == 0 )) && log "waiting for network..."
+	sleep 5
+done
+getent hosts github.com >/dev/null 2>&1 || fail "no network after 10 minutes"
+
+WORK="$CACHE/$UPSTREAM"
+rm -rf "$WORK"; mkdir -p "$WORK"
+log "fetching source (github.com/intel/media-driver, tag $TAG)"
+timeout 1200 git clone -q --depth 1 --branch "$TAG" https://github.com/intel/media-driver.git \
+	"$WORK/src" || fail "could not fetch media-driver $TAG"
+
+log "applying patch"
+(cd "$WORK/src" && patch -p1 --forward --batch < "$PATCH") > "$WORK/patch.log" 2>&1 \
+	|| { cat "$WORK/patch.log"; fail "patch does not apply to media-driver $UPSTREAM (needs updating)"; }
+
+log "configuring"
+# Same flags as Arch's PKGBUILD, plus only Gen11 (ICL/EHL/JSL; Lakefield uses the ICL code)
+cmake -S "$WORK/src" -B "$WORK/build" -G 'Unix Makefiles' -Wno-author \
+	-DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
+	-DCMAKE_POLICY_VERSION_MINIMUM=3.5.0 -DINSTALL_DRIVER_SYSCONF=OFF \
+	-DMEDIA_BUILD_FATAL_WARNINGS=OFF \
+	-DGEN8=OFF -DGEN9=OFF -DGEN12=OFF -DMTL=OFF -DARL=OFF -DBMG=OFF -DLNL=OFF -DNVL=OFF \
+	-DCRI=OFF -DPTL=OFF \
+	> "$WORK/cmake.log" 2>&1 || { tail -30 "$WORK/cmake.log"; fail "cmake failed"; }
+
+log "building (takes about 25 minutes)"
+make -C "$WORK/build" -j"$(nproc)" iHD_drv_video > "$WORK/build.log" 2>&1 \
+	|| { grep -E 'error:|Error [0-9]' "$WORK/build.log" | head -20; fail "build failed"; }
+
+SO="$WORK/build/media_driver/iHD_drv_video.so"
+strip --strip-unneeded "$SO"
+
+log "verifying"
+[[ -e $RENDER_NODE ]] || fail "no $RENDER_NODE to verify against (is the patched i915 loaded?)"
+vainfo_out=$(LIBVA_DRIVERS_PATH=$(dirname "$SO") LIBVA_DRIVER_NAME=iHD \
+	vainfo --display drm --device "$RENDER_NODE" 2>&1) || true   # capture first (pipefail)
+[[ $vainfo_out == *"VAProfileH264Main"*"VAEntrypointVLD"* ]] \
+	|| { echo "$vainfo_out" | tail -5; fail "built driver does not initialise or lists no H.264 decode"; }
+
+if (( ! INSTALL )); then
+	log "built and verified (not installed): $SO"
+	exit 0
+fi
+
+install -Dm755 "$SO" "$DEST.new"
+mv -f "$DEST.new" "$DEST"            # atomic: apps never see a half-written driver
+rm -f "$DEST.stale"
+echo "$VERSIONS" > "$STAMP"
+rm -rf "$WORK"
+log "installed $DEST"
+notify "Hardware video decoding ready" "The Lakefield media driver was rebuilt for intel-media-driver $UPSTREAM. Restart video apps to use it."

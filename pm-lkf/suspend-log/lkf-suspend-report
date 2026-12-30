@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Per-suspend battery drain report from /var/log/lkf-suspend.tsv (written by the
+lkf-suspend-log system-sleep hook). Pairs each pre with the next post of the same boot.
+
+Only systemd-driven suspends are logged (rtcwake / direct /sys/power/state bypass the hook).
+The gauge moves in 10 mWh steps and the percentage lags after long rests, so short suspends
+are noisy; trust the summary over many hours."""
+import argparse
+import sys
+from datetime import datetime
+
+LPIT_WRAP_US = 2**32 / 32768 * 1e6  # 32768 Hz, 32 bits: wraps every 36.4 h of S0ix
+
+
+def num(s):
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def load(path):
+    rows = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if len(p) < 11 or p[0] == "realtime_epoch_ms" or p[2] not in ("pre", "post"):
+                    continue
+                rows.append(p)
+    except OSError as e:
+        print(f"cannot read {path}: {e}", file=sys.stderr)
+        sys.exit(1)
+    return rows
+
+
+def pair(rows):
+    pairs, cur = [], None
+    for r in rows:
+        if r[2] == "pre":
+            cur = r
+        elif cur is not None and r[1] == cur[1]:
+            pairs.append((cur, r))
+            cur = None
+        else:
+            cur = None
+    return pairs
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--file", default="/var/log/lkf-suspend.tsv")
+    ap.add_argument("--since", help="YYYY-MM-DD (local time)")
+    ap.add_argument("--min-minutes", type=float, default=0, help="hide suspends shorter than this")
+    a = ap.parse_args()
+
+    since = None
+    if a.since:
+        try:
+            since = datetime.strptime(a.since, "%Y-%m-%d").timestamp()
+        except ValueError:
+            ap.error("--since needs YYYY-MM-DD")
+
+    pairs = pair(load(a.file))
+    if not pairs:
+        print("no complete suspend (pre+post) pairs logged yet")
+        return
+
+    print(f"{'start':16} {'dur':>6} {'action':8} {'bat%':>9} {'dmWh':>6} {'avgW':>6} {'S0ix%':>6} irq")
+    tot_s = tot_uwh = tot_full = 0.0
+    n_bat = n_full = 0
+    for pre, post in pairs:
+        t0, t1 = num(pre[0]), num(post[0])
+        if t0 is None or t1 is None or t1 <= t0:
+            continue
+        if since is not None and t0 / 1000 < since:
+            continue
+        dur = (t1 - t0) / 1000
+        if dur < a.min_minutes * 60:
+            continue
+        e0, e1 = num(pre[4]), num(post[4])
+        full = num(post[5]) or num(pre[5])
+        dwh = (e0 - e1) / 1000 if e0 is not None and e1 is not None else None
+        ac = (pre[8] == "1" or post[8] == "1"
+              or pre[7] in ("Charging", "Full") or post[7] in ("Charging", "Full"))
+        avg = "-"
+        if ac:
+            avg = "AC"
+        elif dwh is not None and dur >= 600:
+            avg = f"{dwh / 1000 / (dur / 3600):.3f}"
+            tot_s += dur
+            tot_uwh += dwh * 1000
+            if full:
+                tot_full += full
+                n_full += 1
+            n_bat += 1
+        l0, l1 = num(pre[9]), num(post[9])
+        s0 = "-"
+        if l1 is not None:
+            if l0 is None:
+                d = l1
+            elif l1 >= l0:
+                d = l1 - l0
+            else:
+                # Lower than before: the 32-bit counter wrapped, or it restarted (it does at the
+                # first S0ix after a reboot). A wrap must fit into the suspend.
+                d = l1 + LPIT_WRAP_US - l0
+                if d > dur * 1e6 * 1.01:
+                    d = l1
+            s0 = f"{min(100.0, d / (dur * 1e6) * 100):.0f}"
+        h, m = divmod(int(dur // 60), 60)
+        bat = f"{pre[6]}>{post[6]}"
+        dm = "-" if dwh is None else f"{dwh:.0f}"
+        start = datetime.fromtimestamp(t0 / 1000).strftime("%Y-%m-%d %H:%M")
+        print(f"{start:16} {f'{h}:{m:02d}':>6} {pre[3][:8]:8} {bat:>9} {dm:>6} {avg:>6} {s0:>6} {post[10]}")
+
+    if n_bat and tot_s > 0:
+        hrs = tot_s / 3600
+        mwh = tot_uwh / 1000
+        w = mwh / 1000 / hrs
+        mean_full = tot_full / n_full if n_full else 0
+        pct = f", {tot_uwh / mean_full * 100 / hrs:.2f} %/h of full" if mean_full else ""
+        print(f"\nbattery-only (>=10 min, {n_bat} suspends): {hrs:.2f} h, {mwh:.0f} mWh, avg {w:.3f} W{pct}")
+    else:
+        print("\nno battery-only suspends >= 10 min yet")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Build and install the patched intel_ishtp_eclite module (X1 Fold battery via the ISH
+# EC-Lite, ACPI INT3538) for one kernel.
+#   lkf-ish-build <kernel-release>                build + install to /lib/modules/<kver>/updates
+#   lkf-ish-build <kernel-release> --no-install   build only (for testing), prints module path
+# Fetches the matching upstream ishtp_eclite.c (signed tag, verified), applies the patch,
+# builds only intel_ishtp_eclite.ko against the installed headers. On failure nothing is
+# installed (stock module stays, i.e. no battery information on this machine).
+# The common flow lives in lkf-build.sh (installed at /usr/local/lib/lkf/; a copy next to this
+# script wins, which is how the dry run works: copy this script, ../ishtp-eclite-lkf.patch,
+# ../Kbuild.eclite, ../../lib/lkf-build.sh and ../../lib/keys/gregkh.asc into one directory, then
+#   LKF_CACHE=<dir>/cache <dir>/lkf-ish-build $(uname -r) --no-install ).
+set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
+for l in "$HERE/lkf-build.sh" /usr/local/lib/lkf/lkf-build.sh; do
+	[[ -r $l ]] && { source "$l"; break; }
+done
+declare -F lkf_build_main >/dev/null || { echo "lkf-ish: lkf-build.sh not found" >&2; exit 1; }
+
+COMP=ish
+NOTIFY_APP="X1 Fold battery"
+FAIL_TITLE="Battery driver rebuild failed for"
+FAIL_HINT="No battery level on this kernel."
+SPARSE_PATHS=(/drivers/platform/x86/intel/ishtp_eclite.c)
+CHECK_FILES=(drivers/platform/x86/intel/ishtp_eclite.c)
+SRC_REL=drivers/platform/x86/intel
+PATCH_NAME=ishtp-eclite-lkf.patch
+KBUILD_NAME=Kbuild.eclite
+MODULE=intel_ishtp_eclite
+
+lkf_check_module() {
+	local strs
+	strs=$(strings "$1")   # capture first: grep -q + pipefail = SIGPIPE race
+	[[ $strs == *INT3538* ]] || fail "built module lacks the INT3538 lookup"
+}
+lkf_post_install() {
+	if [[ $KVER != "$(uname -r)" ]]; then
+		notify "Battery driver ready for $KVER" "The patched intel_ishtp_eclite will be used after you reboot into the new kernel."
+	fi
+}
+
+lkf_build_main "$@"

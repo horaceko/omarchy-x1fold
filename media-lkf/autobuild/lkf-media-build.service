@@ -1,0 +1,13 @@
+[Unit]
+Description=Build Lakefield-patched intel-media-driver (VA-API iHD)
+Documentation=https://github.com/horaceko/omarchy-x1fold
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/lkf-media/lkf-media-build
+SyslogIdentifier=lkf-media-build
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

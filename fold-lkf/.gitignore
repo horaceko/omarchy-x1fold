@@ -1,0 +1,14 @@
+# Allow-list: only what's needed to install keyboard-on-screen support is tracked. Build
+# output, test scripts and their logs are local byproducts of development.
+/*
+!/.gitignore
+!/lkf_fold_dock.c
+!/Kbuild
+!/dkms.conf
+!/fold-dock.lua
+!/lkf-rotate
+!/lkf-fold-anim
+!/lkf-omarchy-shell-patch
+!/omarchy-shell-remap.patch
+!/autobuild/
+!/upstream/

@@ -1,0 +1,11 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/share/omarchy/shell/plugins/polkit/PolkitAgent.qml
+Target = usr/share/omarchy/shell/plugins/polkit/PolkitModel.js
+
+[Action]
+Description = Re-applying the LKF face unlock patch to the Omarchy polkit dialog...
+When = PostTransaction
+Exec = /usr/local/lib/lkf-face/lkf-omarchy-shell-patch --patch /usr/local/lib/lkf-face/omarchy-polkit-face.patch --target plugins/polkit/PolkitAgent.qml --name face-polkit

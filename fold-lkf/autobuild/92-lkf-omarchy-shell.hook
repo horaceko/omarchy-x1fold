@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/share/omarchy/shell/Ui/ScreenMoveRemap.qml
+
+[Action]
+Description = Re-applying the LKF rotation-flash fix to the Omarchy shell...
+When = PostTransaction
+Exec = /usr/local/lib/lkf-fold/lkf-omarchy-shell-patch

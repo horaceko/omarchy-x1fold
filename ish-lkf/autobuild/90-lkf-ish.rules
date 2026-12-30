@@ -1,0 +1,13 @@
+# Lakefield ISH (Integrated Sensor Hub, 8086:98fc) is missing from intel_ish_ipc's ID
+# table. Bind it with a dynamic ID: it then works with the driver's defaults (BIOS-loaded
+# firmware). The ISH carries the EC-Lite (battery/AC via intel_ishtp_eclite) and the
+# accelerometer/gyro/hinge sensors. Writing new_id fails harmlessly if the driver already
+# knows the ID.
+# power/wakeup: the lid (fold/unfold) is reported by the ISH, and intel_ish_ipc only arms the
+# ISH interrupt as an s2idle wake source if device_may_wakeup() (it enables that by default for
+# Elkhart Lake only). Without it unfolding doesn't wake the machine. A 10-min rtcwake showed no
+# stray ISH wakes.
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x8086", ATTR{device}=="0x98fc", \
+  ATTR{power/wakeup}="enabled", \
+  RUN+="/usr/bin/modprobe intel_ish_ipc", \
+  RUN+="/bin/sh -c 'echo 8086 98fc > /sys/bus/pci/drivers/intel_ish_ipc/new_id || true'"

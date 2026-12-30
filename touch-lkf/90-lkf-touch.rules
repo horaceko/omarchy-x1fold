@@ -1,0 +1,3 @@
+# X1 Fold: the digitizer stops after the keyboard is put on / taken off the screen; re-probe
+# ithc on every dock change (lkf_fold_dock sends a change uevent). x1fold/touch-lkf
+ACTION=="change", SUBSYSTEM=="platform", KERNEL=="LEN009E:00", RUN+="/usr/bin/systemctl --no-block restart lkf-touch-reprobe.service"

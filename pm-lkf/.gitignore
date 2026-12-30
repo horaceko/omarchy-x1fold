@@ -1,0 +1,5 @@
+# Allow-list: only the suspend battery logger is installable; everything else here is local
+# suspend power diagnostics (test scripts and logs).
+/*
+!/.gitignore
+!/suspend-log/

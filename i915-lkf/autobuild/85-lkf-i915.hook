@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = linux-omarchy
+Target = linux-omarchy-headers
+
+[Action]
+Description = Building Lakefield-patched i915 for new kernels (takes ~4-9 min, please wait)...
+When = PostTransaction
+NeedsTargets
+Exec = /usr/local/lib/lkf-i915/lkf-i915-sync --hook

@@ -1,0 +1,105 @@
+From ea12d776109c06b7ffce5f9d44787eda073502e5 Mon Sep 17 00:00:00 2001
+From: Horace Ko <horace.ko@gmail.com>
+Date: Fri, 16 Oct 2026 13:33:17 +0800
+Subject: [PATCH 1/2] Remap bar and background only when the screen origin
+ moves
+
+Quickshell signals a screen's x and y on every geometry change, so a
+rotation, mode or scale change that keeps the origin pulsed the remap
+guard too, flashing the bar and background and rebuilding the bar's
+widgets. Compare against the last seen origin and remap only when it
+actually moved.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ shell/Ui/ScreenMoveRemap.qml           | 25 ++++++++++++++--
+ test/shell.d/screen-move-remap-test.sh | 40 ++++++++++++++++++++++++++
+ 2 files changed, 63 insertions(+), 2 deletions(-)
+ create mode 100644 test/shell.d/screen-move-remap-test.sh
+
+diff --git a/shell/Ui/ScreenMoveRemap.qml b/shell/Ui/ScreenMoveRemap.qml
+index 44d2308..66f833b 100644
+--- a/shell/Ui/ScreenMoveRemap.qml
++++ b/shell/Ui/ScreenMoveRemap.qml
+@@ -35,9 +35,30 @@ Item {
+     onTriggered: root.remapping = false
+   }
+ 
++  // Quickshell signals x and y on every geometry change, so a rotation or mode
++  // change that keeps the origin would remap too. Only a moved origin does.
++  property int lastX: 0
++  property int lastY: 0
++
++  function syncOrigin() {
++    if (!screen) return
++    lastX = screen.x
++    lastY = screen.y
++  }
++
++  function originMoved() {
++    if (!screen || (screen.x === lastX && screen.y === lastY)) return
++    lastX = screen.x
++    lastY = screen.y
++    settleTimer.restart()
++  }
++
++  Component.onCompleted: syncOrigin()
++  onScreenChanged: syncOrigin()
++
+   Connections {
+     target: root.screen
+-    function onXChanged() { settleTimer.restart() }
+-    function onYChanged() { settleTimer.restart() }
++    function onXChanged() { root.originMoved() }
++    function onYChanged() { root.originMoved() }
+   }
+ }
+diff --git a/test/shell.d/screen-move-remap-test.sh b/test/shell.d/screen-move-remap-test.sh
+new file mode 100644
+index 0000000..3e60409
+--- /dev/null
++++ b/test/shell.d/screen-move-remap-test.sh
+@@ -0,0 +1,40 @@
++#!/bin/bash
++
++set -euo pipefail
++
++source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/base-test.sh"
++
++# Quickshell forwards QScreen::geometryChanged to x, y, width and height alike,
++# so a rotation, mode or scale change fires onXChanged/onYChanged even when the
++# origin stays put. Remapping on each one flashed the bar and background and
++# rebuilt the bar's widgets. The guard has to remember the last origin and
++# pulse only when it actually moved.
++run_node_test <<'JS'
++const fs = require('fs')
++const source = fs.readFileSync(root + '/shell/Ui/ScreenMoveRemap.qml', 'utf8')
++
++assert(
++  !/function on[XY]Changed\(\)\s*\{\s*settleTimer\.restart\(\)/.test(source),
++  'a screen x or y signal does not restart the settle timer unconditionally'
++)
++
++const moved = source.match(/function originMoved\(\)\s*\{([^}]*)\}/)
++assert(
++  moved && /screen\.x === lastX && screen\.y === lastY/.test(moved[1]) &&
++    moved[1].indexOf('return') !== -1 &&
++    moved[1].indexOf('return') < moved[1].indexOf('settleTimer.restart()'),
++  'an unchanged origin returns before the settle timer restarts'
++)
++assert(
++  /function onXChanged\(\)\s*\{\s*root\.originMoved\(\)/.test(source) &&
++    /function onYChanged\(\)\s*\{\s*root\.originMoved\(\)/.test(source),
++  'both x and y signals go through the origin comparison'
++)
++
++assert(
++  /function syncOrigin\(\)\s*\{[^}]*lastX = screen\.x[^}]*lastY = screen\.y/.test(source) &&
++    /Component\.onCompleted: syncOrigin\(\)/.test(source) &&
++    /onScreenChanged: syncOrigin\(\)/.test(source),
++  'the remembered origin is seeded on completion and whenever the screen is re-pointed'
++)
++JS
+-- 
+2.55.0
+

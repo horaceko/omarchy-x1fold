@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Make sure every installed linux-omarchy kernel has the patched hci_uart
+# module, and remove leftover modules of kernels that were uninstalled.
+#   lkf-bt-sync          (no argument) builds run in the foreground, output on the terminal
+#                         (setup.sh, manual runs); the build rebuilds the UKI itself
+#   lkf-bt-sync --hook   pacman hook (PostTransaction, before the mkinitcpio hook): builds run
+#                         in the foreground, so pacman (and the reboot prompt after it) waits
+#   lkf-bt-sync --queue  boot service: builds run as lkf-bt-build@<kver>.service in the background
+set -uo pipefail
+LIBDIR=$(dirname "$(readlink -f "$0")")
+PATCH="$LIBDIR/hci-intel-int33e4.patch"
+
+FOREGROUND=1
+case ${1:-} in
+	"") ;;
+	--queue) FOREGROUND=0 ;;
+	--hook)
+		# the hook's targets (package names) arrive on stdin; read them before any build runs
+		mapfile -t TARGETS
+		export LKF_IN_PACMAN=1
+		# pacman's own mkinitcpio hook runs after us and builds the UKI with the new module
+		for t in "${TARGETS[@]}"; do
+			[[ $t == linux-omarchy ]] && export LKF_INITRAMFS_FOLLOWS=1
+		done
+		;;
+	*)
+		echo "usage: $0 [--hook | --queue]" >&2
+		exit 2
+		;;
+esac
+
+# build_now <kver>: foreground build, output to the terminal and the journal (tag lkf-bt-build)
+build_now() {
+	local kver=$1 rc
+	echo "lkf-bt: building for $kver in the foreground; don't reboot until this finishes"
+	if command -v systemd-cat >/dev/null 2>&1; then
+		"$LIBDIR/lkf-bt-build" "$kver" </dev/null 2>&1 | tee >(systemd-cat -t lkf-bt-build)
+	else
+		"$LIBDIR/lkf-bt-build" "$kver" </dev/null 2>&1 | tee
+	fi
+	rc=${PIPESTATUS[0]}
+	if (( rc != 0 )); then
+		echo "lkf-bt: ERROR: the Bluetooth build for $kver failed (exit $rc)."
+		echo "lkf-bt: Bluetooth will not work on this kernel."
+		echo "lkf-bt: lkf-bt-sync.service retries at the next boot."
+		echo "lkf-bt: Details: journalctl -t lkf-bt-build"
+	fi
+	return 0
+}
+
+for dir in /usr/lib/modules/*/; do
+	kver=$(basename "$dir")
+	mod="$dir/updates/hci_uart.ko.zst"
+
+	if [[ ! -f $dir/vmlinuz ]]; then
+		# kernel removed; pacman leaves our (unowned) module behind
+		if [[ -f $mod ]]; then
+			echo "lkf-bt: removing leftover module for uninstalled kernel $kver"
+			rm -f "$mod"; rmdir "$dir/updates" "$dir" 2>/dev/null || true
+		fi
+		continue
+	fi
+
+	[[ $(cat "$dir/pkgbase" 2>/dev/null) == linux-omarchy ]] || continue
+
+	# (re)build if missing, or if the patch is newer than the installed module
+	if [[ ! -f $mod || $PATCH -nt $mod ]]; then
+		if (( FOREGROUND )); then
+			build_now "$kver"
+		else
+			echo "lkf-bt: queueing build for $kver"
+			systemctl start --no-block "lkf-bt-build@$kver.service"
+		fi
+	fi
+done
+exit 0

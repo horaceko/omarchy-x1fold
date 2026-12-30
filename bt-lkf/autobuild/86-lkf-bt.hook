@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = linux-omarchy
+Target = linux-omarchy-headers
+
+[Action]
+Description = Building patched Bluetooth driver (hci_uart) for new kernels (~1 min)...
+When = PostTransaction
+NeedsTargets
+Exec = /usr/local/lib/lkf-bt/lkf-bt-sync --hook

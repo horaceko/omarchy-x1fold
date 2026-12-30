@@ -1,0 +1,5 @@
+# X1 Fold: pass the keyboard dock state to ithc (finger Y is rescaled to the visible top part
+# while docked). A module load resets the parameter, so also run when ithc appears; the dock
+# module sends a change uevent when it first finds the keyboard docked at boot. x1fold/touch-lkf
+ACTION=="change", SUBSYSTEM=="platform", KERNEL=="LEN009E:00", RUN+="/usr/local/lib/lkf-touch/lkf-touch-dock"
+ACTION=="add", SUBSYSTEM=="module", KERNEL=="ithc", RUN+="/usr/local/lib/lkf-touch/lkf-touch-dock"

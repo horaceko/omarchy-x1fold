@@ -1,0 +1,8 @@
+# Allow-list: only what's needed to install the LPSS SPI1 fix is tracked. Everything else
+# here (upstream source copies, build output, test scripts and their logs) is a local
+# byproduct of development.
+/*
+!/.gitignore
+!/intel-lpss-pci-lkf.patch
+!/Kbuild.lpss
+!/autobuild/

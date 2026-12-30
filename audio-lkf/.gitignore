@@ -1,0 +1,6 @@
+# Allow-list: only what's needed to install audio support is tracked. Everything else
+# here (upstream source copies, test scripts and their logs, NHLT dumps) is a local
+# byproduct of development.
+/*
+!/.gitignore
+!/autobuild/

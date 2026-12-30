@@ -1,0 +1,96 @@
+#version 450
+// One pass from the decoded camera picture (three 8-bit planes, full range, as the JPEG
+// decoder left them) to the finished I420 frame apps receive: turn by quarter turns, crop or
+// fit into the output, black bars around it, chroma to 4:2:0, full -> limited range.
+// Each invocation writes 4 luma bytes, and inside the chroma area 4 bytes of U and of V.
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D planeY;
+layout(binding = 1) uniform sampler2D planeU;
+layout(binding = 2) uniform sampler2D planeV;
+layout(std430, binding = 3) writeonly buffer Out { uint data[]; };
+
+layout(push_constant) uniform Params {
+    ivec2 outSize;    // output frame (even sizes, width a multiple of 8)
+    int turns;        // quarter turns counter-clockwise
+    int pad0;
+    vec2 cropPos;     // source luma rectangle that is shown
+    vec2 cropSize;
+    vec2 contPos;     // where it lands in the output (after turning)
+    vec2 contSize;
+    vec2 chromaScale; // source luma -> chroma coordinates (0.5, 1.0 for 4:2:2)
+} p;
+
+// Output position (luma pixels, continuous) -> source luma position; false outside the picture.
+bool toSource(vec2 o, out vec2 s) {
+    vec2 uv = (o - p.contPos) / p.contSize;
+    s = vec2(0.0);
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0))))
+        return false;
+    vec2 st;
+    if (p.turns == 0)      st = uv;
+    else if (p.turns == 1) st = vec2(1.0 - uv.y, uv.x);        // 90° counter-clockwise
+    else if (p.turns == 2) st = vec2(1.0 - uv.x, 1.0 - uv.y);
+    else                   st = vec2(uv.y, 1.0 - uv.x);        // 90° clockwise
+    s = p.cropPos + st * p.cropSize;
+    return true;
+}
+
+// Bilinear from an 8-bit plane, position in texels (centres at +0.5); returns 0..255.
+float sample8(sampler2D t, vec2 pos) {
+    ivec2 size = textureSize(t, 0);
+    vec2 q = pos - 0.5;
+    ivec2 i0 = ivec2(floor(q));
+    vec2 f = q - vec2(i0);
+    ivec2 i1 = clamp(i0 + 1, ivec2(0), size - 1);
+    i0 = clamp(i0, ivec2(0), size - 1);
+    float a = texelFetch(t, i0, 0).r;
+    float b = texelFetch(t, ivec2(i1.x, i0.y), 0).r;
+    float c = texelFetch(t, ivec2(i0.x, i1.y), 0).r;
+    float d = texelFetch(t, i1, 0).r;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y) * 255.0;
+}
+
+uint byte(float v) {
+    return uint(clamp(v + 0.5, 0.0, 255.0));
+}
+
+void main() {
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    int wordsPerRow = p.outSize.x / 4;
+    if (g.x >= wordsPerRow || g.y >= p.outSize.y)
+        return;
+
+    uint luma = 0u;
+    for (int k = 0; k < 4; k++) {
+        vec2 s;
+        float y = 16.0;
+        if (toSource(vec2(g.x * 4 + k, g.y) + 0.5, s))
+            y = 16.0 + sample8(planeY, s) * (219.0 / 255.0);
+        luma |= byte(y) << (8 * k);
+    }
+    data[g.y * wordsPerRow + g.x] = luma;
+
+    // Chroma planes: half size each way; this invocation covers 4 chroma samples of a row.
+    int cWords = p.outSize.x / 8;
+    if (g.x >= cWords || g.y >= p.outSize.y / 2)
+        return;
+    uint cu = 0u, cv = 0u;
+    for (int k = 0; k < 4; k++) {
+        // centre of the 2x2 output luma block this chroma sample stands for
+        vec2 s;
+        float u = 128.0, v = 128.0;
+        if (toSource(vec2((g.x * 4 + k) * 2 + 1, g.y * 2 + 1), s)) {
+            vec2 cs = s * p.chromaScale;
+            u = 128.0 + (sample8(planeU, cs) - 128.0) * (224.0 / 255.0);
+            v = 128.0 + (sample8(planeV, cs) - 128.0) * (224.0 / 255.0);
+        }
+        cu |= byte(u) << (8 * k);
+        cv |= byte(v) << (8 * k);
+    }
+    int lumaWords = wordsPerRow * p.outSize.y;
+    int planeWords = cWords * (p.outSize.y / 2);
+    data[lumaWords + g.y * cWords + g.x] = cu;
+    data[lumaWords + planeWords + g.y * cWords + g.x] = cv;
+}

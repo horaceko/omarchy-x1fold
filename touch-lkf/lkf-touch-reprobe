@@ -1,0 +1,14 @@
+#!/bin/bash
+# Re-probe ithc (unbind + bind = full THC/touch-IC re-init). The X1 Fold's digitizer goes
+# silent whenever the keyboard is put on or taken off the screen, without any error the
+# driver could see; a re-probe brings it back. Run by lkf-touch-reprobe.service, which the
+# udev rule 90-lkf-touch.rules restarts on every dock change (LEN009E change uevent).
+PCI=0000:00:11.0
+DRV=/sys/bus/pci/drivers/ithc
+if [[ ! -e $DRV/$PCI ]]; then
+	echo "ithc not bound to $PCI, nothing to do"
+	exit 0
+fi
+echo "$PCI" > "$DRV/unbind"
+echo "$PCI" > "$DRV/bind"
+echo "re-probed ithc (docked=$(cat /sys/bus/platform/devices/LEN009E:00/docked 2>/dev/null))"

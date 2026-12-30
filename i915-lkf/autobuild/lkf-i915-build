@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Build and install the Lakefield-patched i915 module for one kernel.
+#   lkf-i915-build <kernel-release>            build + install to /lib/modules/<kver>/updates
+#   lkf-i915-build <kernel-release> --no-install   build only (for testing), prints module path
+# Downloads the matching upstream source (signed tag, verified), applies the patch, builds
+# against the installed headers. On failure nothing is installed (stock i915 stays).
+# The common flow lives in lkf-build.sh (installed at /usr/local/lib/lkf/; a copy next to this
+# script wins, which is how the dry run works: copy this script, ../lakefield-9840.patch,
+# ../../lib/lkf-build.sh and ../../lib/keys/gregkh.asc into one directory, then
+#   LKF_CACHE=<dir>/cache <dir>/lkf-i915-build $(uname -r) --no-install ).
+set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
+for l in "$HERE/lkf-build.sh" /usr/local/lib/lkf/lkf-build.sh; do
+	[[ -r $l ]] && { source "$l"; break; }
+done
+declare -F lkf_build_main >/dev/null || { echo "lkf-i915: lkf-build.sh not found" >&2; exit 1; }
+
+COMP=i915
+NOTIFY_APP="Lakefield i915"
+FAIL_TITLE="i915 rebuild failed for"
+FAIL_HINT="The stock driver (slow simpledrm) will be used."
+SPARSE_PATHS=(/drivers/gpu/drm/i915/ /drivers/platform/x86/intel_ips.h)
+CHECK_FILES=(drivers/gpu/drm/i915/i915_pci.c drivers/platform/x86/intel_ips.h)
+SRC_REL=drivers/gpu/drm/i915
+PATCH_NAME=lakefield-9840.patch
+MODULE=i915
+
+lkf_prepare() {
+	# makes i915's ../../drivers/... trace includes resolve (shim/../../drivers = tree/drivers)
+	mkdir -p "$WORK/tree/include/trace-shim"
+	MAKE_ARGS=(KCFLAGS="-I$WORK/tree/include/trace-shim")
+}
+lkf_check_module() {
+	local aliases
+	aliases=$(modinfo -F alias "$1")   # capture first: grep -q + pipefail = SIGPIPE race
+	[[ ${aliases,,} == *d00009840* ]] || fail "built module lacks the 9840 alias"
+}
+lkf_post_install() {
+	# Put the new module into the initramfs, so i915 (not simpledrm, which flickers and
+	# ignores the panel orientation) drives the LUKS prompt. mkinitcpio's autodetect only
+	# includes i915 once a module with the 9840 alias exists, so the rebuild pacman did for
+	# a new kernel left it out. (From the pacman hook, pacman's own mkinitcpio pass follows
+	# and picks the module up; otherwise this rebuilds once pacman's lock is gone.)
+	lkf_rebuild_initramfs "i915 in the initramfs" "i915 loads only after the LUKS prompt"
+	if [[ $KVER == "$(uname -r)" ]]; then
+		notify "Lakefield i915 rebuilt for $KVER" "Reboot to switch from simpledrm to the patched i915 display driver."
+	else
+		notify "Lakefield i915 ready for $KVER" "The patched display driver will be used after you reboot into the new kernel."
+	fi
+}
+
+lkf_build_main "$@"

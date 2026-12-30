@@ -1,0 +1,64 @@
+#!/bin/bash
+# systemd system-sleep hook: one TSV line per suspend/resume with battery state, so
+# lkf-suspend-report can show real-world drain per suspend. Installed to
+# /usr/lib/systemd/system-sleep/lkf-suspend-log. $1 = pre|post, $2 = suspend|hibernate|...
+# Never fails the suspend (always exit 0), no sleeps, no network.
+# Only systemd-driven suspends are seen: rtcwake and direct /sys/power/state writes bypass
+# system-sleep hooks. The gauge (ISH EC-Lite) moves in 10 mWh steps and the percentage lags
+# after long rests/charging, so short suspends are noisy; the value is the aggregate over many
+# hours. logind re-suspends after early ISH wakes; each cycle is its own pre/post pair.
+# Columns: realtime_epoch_ms boot_id8 phase action energy_now_uWh energy_full_uWh capacity_pct
+#          bat_status ac_online lpit_us wakeup_irq
+# Test override: LKF_SUSPEND_LOG=<file>.
+
+phase=${1:-}
+action=${2:-}
+[[ $phase == pre || $phase == post ]] || exit 0
+LOG=${LKF_SUSPEND_LOG:-/var/log/lkf-suspend.tsv}
+HEADER=$'realtime_epoch_ms\tboot_id8\tphase\taction\tenergy_now_uWh\tenergy_full_uWh\tcapacity_pct\tbat_status\tac_online\tlpit_us\twakeup_irq'
+
+rd() { # file -> first line or NA
+	local v
+	v=$(cat "$1" 2>/dev/null | head -n1) || v=
+	printf '%s' "${v:-NA}"
+}
+
+{
+	umask 022
+	[[ -s $LOG ]] || printf '%s\n' "$HEADER" >"$LOG"
+
+	prev=$(tail -n1 "$LOG" 2>/dev/null)
+
+	now=$(date +%s%3N 2>/dev/null) || now=NA
+	boot=$(rd /proc/sys/kernel/random/boot_id)
+	boot=${boot:0:8}
+	bat=/sys/class/power_supply/BAT1
+	en=$(rd $bat/energy_now)
+	ef=$(rd $bat/energy_full)
+	cap=$(rd $bat/capacity)
+	st=$(rd $bat/status)
+	ac=$(rd /sys/class/power_supply/AC/online)
+	lpit=$(rd /sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us)
+	irq=NA
+	[[ $phase == post ]] && irq=$(rd /sys/power/pm_wakeup_irq)
+
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+		"$now" "$boot" "$phase" "$action" "$en" "$ef" "$cap" "$st" "$ac" "$lpit" "$irq" >>"$LOG"
+
+	msg="$phase $action: ${cap}% ${st}, ${en} uWh, AC ${ac}"
+	if [[ $phase == post ]]; then
+		IFS=$'\t' read -r p_t p_boot p_phase _ p_en _ <<<"$prev"
+		if [[ $p_phase == pre && $p_boot == "$boot" && $p_t =~ ^[0-9]+$ && $now =~ ^[0-9]+$ ]]; then
+			dt=$((now - p_t))
+			msg+=", slept $((dt / 1000)) s"
+			if [[ $p_en =~ ^[0-9]+$ && $en =~ ^[0-9]+$ ]]; then
+				d=$((p_en - en))
+				msg+=", drain $((d / 1000)) mWh"
+				((dt > 0)) && msg+=", avg $(awk -v d="$d" -v t="$dt" 'BEGIN{printf "%.3f", d/1e6/(t/3.6e6)}') W"
+			fi
+		fi
+		msg+=", wake irq ${irq}"
+	fi
+	logger -t lkf-suspend-log -- "$msg" 2>/dev/null
+} 2>/dev/null
+exit 0

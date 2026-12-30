@@ -1,0 +1,5 @@
+# X1 Fold (Lakefield) on the avs DSP driver: the DMIC card's only control, "DMIC Volume" (the
+# DSP's gain stage), starts at 0 = silence. Set it to unity (0x7fffffff). Runs after
+# 90-alsa-restore.rules; alsactl stores the value at shutdown, so a restore agrees with it.
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="controlC*", KERNELS=="avs_dmic.*", ATTRS{id}=="DMIC", \
+  RUN+="/usr/bin/amixer -q -c DMIC cset name='DMIC Volume' 2147483647"

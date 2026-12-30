@@ -1,0 +1,69 @@
+#!/bin/bash
+# mkinitcpio install hook "lkf-bluetooth": a Bluetooth keyboard at the LUKS password prompt on
+# the ThinkPad X1 Fold (UART Bluetooth, patched hci_uart). Installed by bt-lkf/autobuild/setup.sh
+# --initramfs as /etc/initcpio/install/lkf-bluetooth; runtime part in /etc/initcpio/hooks/.
+#
+# SECURITY: this copies the pairing keys of the matching devices into the initramfs, which is
+# not encrypted. Someone who can read the boot partition can then impersonate the keyboard or
+# decrypt a radio capture of what is typed on it (including the disk password).
+
+build() {
+    local match=${LKF_BT_INITRAMFS_MATCH:-Lenovo Fold} info dev adapter found=0
+
+    # UART chain, the kill-line GPIO controller, Bluetooth, uhid for HID over GATT, and the
+    # crypto LE pairing/encryption (SMP) needs that isn't built in (cmac; aesni for aes)
+    map add_module intel_lpss_pci intel_lpss idma64 8250_dw pinctrl_lakefield \
+        bluetooth btintel hci_uart uhid cmac ccm aesni_intel
+
+    # hci_uart doesn't declare the CcP firmware; hw_variant 20, hw_rev 1, fw_rev 3
+    add_firmware intel/ibt-20-1-3.sfi intel/ibt-20-1-3.ddc
+
+    add_binary /usr/bin/dbus-daemon
+    # dbus-daemon looks up its own UID; without a passwd entry for root it never answers
+    # (bluetoothd: "D-Bus setup failed: Did not receive a reply"). The busybox image has none.
+    [[ -e $BUILDROOT/etc/passwd ]] || printf 'root:x:0:0:root:/root:/bin/sh\n' > "$BUILDROOT/etc/passwd"
+    [[ -e $BUILDROOT/etc/group ]] || printf 'root:x:0:\n' > "$BUILDROOT/etc/group"
+    add_binary /usr/lib/bluetooth/bluetoothd
+    add_binary /usr/bin/btmgmt   # powers the adapter off before switch_root
+    if [[ ${LKF_BT_INITRAMFS_SNOOP:-0} == 1 ]]; then
+        # diagnostic HCI capture of the prompt-time bringup (flag file read by the runtime hook)
+        add_binary /usr/bin/btmon
+        printf '1\n' > "$BUILDROOT/etc/lkf-bt-snoop"
+    fi
+    # a missing file must not break every mkinitcpio run (e.g. after a half-done removal)
+    if [[ -f /usr/local/lib/lkf-bt/initramfs-dbus.conf ]]; then
+        add_file /usr/local/lib/lkf-bt/initramfs-dbus.conf /etc/lkf-bt-dbus.conf
+    else
+        warning "lkf-bluetooth: /usr/local/lib/lkf-bt/initramfs-dbus.conf is missing; the keyboard won't work at the prompt (rerun bt-lkf/autobuild/setup.sh --initramfs, or --remove-initramfs)"
+    fi
+    [[ -f /etc/bluetooth/main.conf ]] && add_file /etc/bluetooth/main.conf
+    [[ -f /etc/bluetooth/input.conf ]] && add_file /etc/bluetooth/input.conf
+
+    # Pairing records of the matching devices only (not every paired device)
+    for info in /var/lib/bluetooth/*/*/info; do
+        [[ -f $info ]] || continue
+        grep -qE "^(Name|Alias)=.*${match}" "$info" || continue
+        dev=${info%/info}
+        adapter=${dev%/*}
+        add_full_dir "$dev"
+        [[ -f $adapter/settings ]] && add_file "$adapter/settings"
+        [[ -f $adapter/identity ]] && add_file "$adapter/identity"
+        [[ -f $adapter/cache/${dev##*/} ]] && add_file "$adapter/cache/${dev##*/}"
+        found=$((found + 1))
+    done
+    if (( found == 0 )); then
+        warning "lkf-bluetooth: no paired device matching '%s'; pair the keyboard, then rebuild" "$match"
+    fi
+
+    add_runscript
+}
+
+help() {
+    cat <<HELPEOF
+Starts dbus-daemon and bluetoothd in the initramfs so a paired Bluetooth keyboard (by default
+the ThinkPad X1 Fold keyboard, LKF_BT_INITRAMFS_MATCH="Lenovo Fold") can type the LUKS
+password. Must come before the encrypt hook. Rebuild the initramfs after re-pairing.
+With LKF_BT_INITRAMFS_SNOOP=1 btmon is included and records the HCI traffic of the prompt-time
+bringup to /run/lkf-bt/hci.snoop (read it with "btmon -r").
+HELPEOF
+}

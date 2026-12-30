@@ -1,0 +1,149 @@
+--- a/plugins/lock/LockView.qml
++++ b/plugins/lock/LockView.qml
+@@ -12,6 +12,8 @@
+   property int backgroundVersion: 0
+   property bool fingerprintConfigured: false
+   property bool fingerprintUnavailable: false
++  // LKF face unlock (local patch, face-lkf)
++  property bool faceMode: false
+   property bool authenticatingPassword: false
+   property string failureMessage: ""
+   property int failedAttempts: 0
+@@ -234,7 +236,7 @@
+         anchors.rightMargin: inputField.borderRight + 18
+         anchors.verticalCenter: parent.verticalCenter
+         visible: root.fingerprintConfigured
+-        text: root.fingerprintUnavailable ? "󰺱" : "󰈷"
++        text: root.fingerprintUnavailable ? "󰺱" : (root.faceMode ? "󰱻" : "󰈷") // LKF face unlock (local patch, face-lkf)
+         color: root.fingerprintUnavailable ? Commons.Color.lock.textError : Commons.Color.lock.placeholder
+         font.family: Style.font.family
+         font.pixelSize: Math.round(root.fieldFontSize * 1.1)
+--- a/plugins/lock/Service.qml
++++ b/plugins/lock/Service.qml
+@@ -24,6 +24,10 @@
+   property bool fingerprintAuthenticating: false
+   property bool passwordPamConfigured: false
+   property bool fingerprintConfigured: false
++  // LKF face unlock (local patch, face-lkf): the fingerprint machinery drives pam_howdy
++  // instead of pam_fprintd while /etc/pam.d/omarchy-lock-face exists.
++  property bool faceMode: false
++  property double faceSecureAtMs: 0
+   property int fingerprintUnreachedStreak: 0
+   property bool fingerprintAttemptReachedDevice: false
+   property bool fingerprintAttemptFastError: false
+@@ -222,6 +226,9 @@
+ 
+     resetAuthenticationState()
+     lockRequested = true
++    // LKF face unlock (local patch, face-lkf): a face scan is passive, so locking while
++    // seated must not unlock; the first wake or a seen resume starts scanning.
++    if (faceMode) { fingerprintPaused = true; noteSleepRequested() }
+     armBlankTimer()
+     logEvent("lock-requested")
+     queueSessionLock()
+@@ -274,6 +281,17 @@
+   // at once, as the sleep watch does.
+   function resumeFingerprint() {
+     if (!fingerprintPaused) return
++    // LKF face unlock (local patch, face-lkf): the lock surface appearing under the pointer
++    // produces a wake with nobody touching anything, which must not start a passive scan.
++    // A seen resume is exempt.
++    if (faceMode && !fingerprintSleptWhilePaused) {
++      var sinceSecure = sessionLock.secure ? Date.now() - faceSecureAtMs : -1
++      if (sinceSecure < 1500) {
++        logEvent("face-wake-ignored: " + sinceSecure + " ms after secure")
++        return
++      }
++      logEvent("face-wake: " + sinceSecure + " ms after secure")
++    }
+     fingerprintPaused = false
+     if (fingerprintSleptWhilePaused) {
+       fingerprintSleptWhilePaused = false
+@@ -389,6 +407,7 @@
+   function startFingerprint() {
+     if (!lockRequested || !sessionLock.secure || !fingerprintConfigured || fingerprintPaused) return
+     if (fingerprintPam.active || fingerprintAuthenticating) return
++    if (faceMode) logEvent("face-start") // LKF face unlock (local patch, face-lkf)
+ 
+     fingerprintAuthenticating = true
+     fingerprintAttemptReachedDevice = false
+@@ -453,6 +472,7 @@
+   }
+ 
+   function handleFingerprintFinished(result) {
++    if (faceMode) logEvent(result === PamResult.Success ? "face-unlock" : "face-fail") // LKF face unlock (local patch, face-lkf)
+     if (result === PamResult.Success && lockRequested) {
+       // A match after a run of misses is the recovery too; the unlock resets
+       // the streak without settling, so log it here or it leaves no trace.
+@@ -471,6 +491,7 @@
+     onSecureStateChanged: {
+       root.logEvent("secure=" + secure)
+       if (secure) {
++        root.faceSecureAtMs = Date.now() // LKF face unlock (local patch, face-lkf)
+         root.pendingSessionLock = false
+         sessionLockStabilizeTimer.stop()
+         pendingSessionLockTimer.stop()
+@@ -513,6 +534,7 @@
+         backgroundVersion: root.backgroundVersion
+         fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
+         fingerprintUnavailable: root.fingerprintUnavailable
++        faceMode: root.faceMode // LKF face unlock (local patch, face-lkf)
+         authenticatingPassword: root.authenticatingPassword
+         failureMessage: root.failureMessage
+         failedAttempts: root.failedAttempts
+@@ -549,6 +571,7 @@
+       backgroundVersion: root.backgroundVersion
+       fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
+       fingerprintUnavailable: root.fingerprintUnavailable
++      faceMode: root.faceMode // LKF face unlock (local patch, face-lkf)
+       authenticatingPassword: false
+       failureMessage: ""
+       failedAttempts: 0
+@@ -588,7 +611,7 @@
+ 
+   PamContext {
+     id: fingerprintPam
+-    config: "omarchy-lock-fingerprint"
++    config: root.faceMode ? "omarchy-lock-face" : "omarchy-lock-fingerprint" // LKF face unlock (local patch, face-lkf)
+     user: root.userName
+ 
+     onPamMessage: {
+@@ -724,7 +747,7 @@
+   // Keep fprintd errors distinguishable from an explicit empty enrollment.
+   Process {
+     id: fingerprintCheckProc
+-    command: ["bash", "-c", "if [[ -f /etc/pam.d/omarchy-lock-fingerprint ]] && command -v fprintd-list >/dev/null 2>&1; then LC_ALL=C fprintd-list \"$USER\" 2>&1; else echo no; fi"]
++    command: ["bash", "-c", "if [[ -f /etc/pam.d/omarchy-lock-face ]]; then echo '- #0: lkf-face'; elif [[ -f /etc/pam.d/omarchy-lock-fingerprint ]] && command -v fprintd-list >/dev/null 2>&1; then LC_ALL=C fprintd-list \"$USER\" 2>&1; else echo no; fi"]
+     stdout: StdioCollector { id: fingerprintCheckStdout; waitForEnd: true }
+     onExited: root.applyFingerprintProbe(fingerprintCheckStdout.text)
+   }
+@@ -854,6 +877,21 @@
+     onFileChanged: reload()
+   }
+ 
++  // LKF face unlock (local patch, face-lkf): this loads asynchronously, so a lock taken
++  // before the answer arrives gets the same no-scan-at-lock pause here.
++  FileView {
++    path: "/etc/pam.d/omarchy-lock-face"
++    watchChanges: true
++    printErrors: false
++    onLoaded: root.faceMode = true
++    onLoadFailed: root.faceMode = false
++    onFileChanged: reload()
++  }
++  onFaceModeChanged: {
++    if (faceMode && lockRequested) { fingerprintPaused = true; noteSleepRequested() }
++    refreshFingerprintStatus()
++  }
++
+   // No lock before PAM is known good. An answer from before then may be stale --
+   // the failsafe can be cleared from a TTY -- so re-ask rather than act on it.
+   onPasswordPamConfiguredChanged: {
+@@ -898,6 +936,7 @@
+         passwordPam: root.passwordPamConfigured,
+         fingerprint: root.fingerprintConfigured,
+         fingerprintUnavailable: root.fingerprintUnavailable,
++        face: root.faceMode, // LKF face unlock (local patch, face-lkf)
+         authenticating: root.authenticating,
+         lastEvent: root.lastEvent,
+         lastEventAt: root.lastEventAt

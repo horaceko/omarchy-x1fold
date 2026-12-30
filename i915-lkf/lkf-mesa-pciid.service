@@ -1,0 +1,18 @@
+[Unit]
+Description=Present Lakefield GPU (8086:9840) to Mesa as Ice Lake GT2 (8086:8a52)
+Documentation=https://github.com/horaceko/omarchy-x1fold
+DefaultDependencies=no
+After=local-fs.target
+Before=display-manager.service systemd-user-sessions.service
+ConditionPathExists=/sys/bus/pci/devices/0000:00:02.0/device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Mesa (via libdrm) reads the GPU's PCI ID from this sysfs file. Mesa has no entry
+# for Lakefield, so shadow it with Ice Lake GT2's ID. The kernel is unaffected.
+ExecStart=/bin/sh -c 'd=$(readlink -f /sys/bus/pci/devices/0000:00:02.0); grep -qix 0x9840 "$d/device" || exit 0; printf "0x8a52\\n" > /run/lkf-mesa-pciid; mount --bind /run/lkf-mesa-pciid "$d/device"'
+ExecStop=/bin/sh -c 'umount "$(readlink -f /sys/bus/pci/devices/0000:00:02.0)/device" 2>/dev/null; rm -f /run/lkf-mesa-pciid'
+
+[Install]
+WantedBy=multi-user.target

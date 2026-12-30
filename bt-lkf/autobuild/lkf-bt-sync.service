@@ -1,0 +1,11 @@
+[Unit]
+Description=Ensure patched hci_uart (X1 Fold UART Bluetooth) exists for installed kernels
+Documentation=https://github.com/horaceko/omarchy-x1fold
+
+[Service]
+Type=oneshot
+# queue the builds: boot must not wait for them
+ExecStart=/usr/local/lib/lkf-bt/lkf-bt-sync --queue
+
+[Install]
+WantedBy=multi-user.target

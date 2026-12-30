@@ -1,0 +1,37 @@
+--- a/Ui/ScreenMoveRemap.qml
++++ b/Ui/ScreenMoveRemap.qml
+@@ -35,9 +35,32 @@
+     onTriggered: root.remapping = false
+   }
+ 
++  // Quickshell signals x/y on every geometry change (a rotation or a mode
++  // change that keeps the origin), so compare against the last origin seen.
++  // Plain values, not bindings: a binding could follow the screen before the
++  // handlers below compare against it.
++  property real lastX: 0
++  property real lastY: 0
++
++  function rememberOrigin() {
++    root.lastX = root.screen ? root.screen.x : 0
++    root.lastY = root.screen ? root.screen.y : 0
++  }
++
++  Component.onCompleted: rememberOrigin()
++  onScreenChanged: rememberOrigin()
++
++  function originMaybeMoved() {
++    if (!root.screen) return
++    if (root.screen.x === root.lastX && root.screen.y === root.lastY) return
++    root.lastX = root.screen.x
++    root.lastY = root.screen.y
++    settleTimer.restart()
++  }
++
+   Connections {
+     target: root.screen
+-    function onXChanged() { settleTimer.restart() }
+-    function onYChanged() { settleTimer.restart() }
++    function onXChanged() { root.originMaybeMoved() }
++    function onYChanged() { root.originMaybeMoved() }
+   }
+ }

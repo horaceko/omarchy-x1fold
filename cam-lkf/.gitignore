@@ -1,0 +1,9 @@
+# Allow-list: only what's needed to install the turned webcam is tracked. Test scripts and
+# their logs are local byproducts of development.
+/*
+!/.gitignore
+!/relay/
+!/lkf-camera-relay@.service
+!/lkf-camera.modprobe.conf
+!/72-lkf-camera.rules
+!/setup.sh

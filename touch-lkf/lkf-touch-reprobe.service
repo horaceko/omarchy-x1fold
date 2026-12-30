@@ -1,0 +1,9 @@
+[Unit]
+Description=X1 Fold: re-initialize the touch controller after a keyboard dock change
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+# Let the digitizer settle first; a restart during the sleep (another dock change) starts over.
+ExecStartPre=/usr/bin/sleep 2
+ExecStart=/usr/local/lib/lkf-touch/lkf-touch-reprobe

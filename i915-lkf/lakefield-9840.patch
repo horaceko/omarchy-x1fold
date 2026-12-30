@@ -1,0 +1,871 @@
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/icl_dsi.c b/display/icl_dsi.c
+--- a/display/icl_dsi.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/icl_dsi.c	2026-10-05 22:35:58.293475526 +0800
+@@ -26,6 +26,8 @@
+  */
+ 
+ #include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/pci.h>
+ 
+ #include <drm/display/drm_dsc_helper.h>
+ #include <drm/drm_atomic_helper.h>
+@@ -246,6 +248,38 @@
+ 		     DSI_FRAME_UPDATE_REQUEST);
+ }
+ 
++/*
++ * Local hack for Lakefield (8086:9840): with i915.lkf_skip_combo_lanes=1 the
++ * ICL combo PHY lane writes below that land on registers which
++ * lkf_dsi_restore_phy_tx() overwrites with the captured firmware values anyway
++ * are skipped (the end state is the same, the intermediate writes just don't
++ * happen). Other combo PHY writes (CL_DW5/DW10, AUX, PCS, TX_DW4 lanes 1/3, ...)
++ * stay. Read at each DSI enable.
++ */
++static bool lkf_skip_combo_lanes;
++module_param_named(lkf_skip_combo_lanes, lkf_skip_combo_lanes, bool, 0644);
++MODULE_PARM_DESC(lkf_skip_combo_lanes,
++		 "Lakefield DSI: skip ICL combo PHY lane writes that the captured firmware values overwrite (default: false)");
++
++static bool lkf_dsi_skip_combo_reg(struct intel_display *display, intel_reg_t reg);
++
++static void lkf_dsi_de_write(struct intel_display *display, intel_reg_t reg, u32 val)
++{
++	if (lkf_dsi_skip_combo_reg(display, reg))
++		return;
++
++	intel_de_write(display, reg, val);
++}
++
++static void lkf_dsi_de_rmw(struct intel_display *display, intel_reg_t reg,
++			   u32 clear, u32 set)
++{
++	if (lkf_dsi_skip_combo_reg(display, reg))
++		return;
++
++	intel_de_rmw(display, reg, clear, set);
++}
++
+ static void dsi_program_swing_and_deemphasis(struct intel_encoder *encoder)
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+@@ -265,7 +299,7 @@
+ 		tmp = intel_de_read(display, ICL_PORT_TX_DW5_LN(0, phy));
+ 		tmp &= ~mask;
+ 		tmp |= val;
+-		intel_de_write(display, ICL_PORT_TX_DW5_GRP(phy), tmp);
++		lkf_dsi_de_write(display, ICL_PORT_TX_DW5_GRP(phy), tmp);
+ 		intel_de_rmw(display, ICL_PORT_TX_DW5_AUX(phy), mask, val);
+ 
+ 		mask = SWING_SEL_LOWER_MASK | SWING_SEL_UPPER_MASK |
+@@ -275,7 +309,7 @@
+ 		tmp = intel_de_read(display, ICL_PORT_TX_DW2_LN(0, phy));
+ 		tmp &= ~mask;
+ 		tmp |= val;
+-		intel_de_write(display, ICL_PORT_TX_DW2_GRP(phy), tmp);
++		lkf_dsi_de_write(display, ICL_PORT_TX_DW2_GRP(phy), tmp);
+ 		intel_de_rmw(display, ICL_PORT_TX_DW2_AUX(phy), mask, val);
+ 
+ 		mask = POST_CURSOR_1_MASK | POST_CURSOR_2_MASK |
+@@ -286,8 +320,8 @@
+ 
+ 		/* Bspec: must not use GRP register for write */
+ 		for (lane = 0; lane <= 3; lane++)
+-			intel_de_rmw(display, ICL_PORT_TX_DW4_LN(lane, phy),
+-				     mask, val);
++			lkf_dsi_de_rmw(display, ICL_PORT_TX_DW4_LN(lane, phy),
++				       mask, val);
+ 	}
+ }
+ 
+@@ -449,8 +483,8 @@
+ 		intel_de_rmw(display, ICL_PORT_TX_DW4_AUX(phy),
+ 			     LOADGEN_SELECT, 0);
+ 		for (lane = 0; lane <= 3; lane++)
+-			intel_de_rmw(display, ICL_PORT_TX_DW4_LN(lane, phy),
+-				     LOADGEN_SELECT, lane != 2 ? LOADGEN_SELECT : 0);
++			lkf_dsi_de_rmw(display, ICL_PORT_TX_DW4_LN(lane, phy),
++				       LOADGEN_SELECT, lane != 2 ? LOADGEN_SELECT : 0);
+ 	}
+ 
+ 	/* Step 4b(ii) set latency optimization for transmit and aux lanes */
+@@ -460,7 +494,7 @@
+ 		tmp = intel_de_read(display, ICL_PORT_TX_DW2_LN(0, phy));
+ 		tmp &= ~FRC_LATENCY_OPTIM_MASK;
+ 		tmp |= FRC_LATENCY_OPTIM_VAL(0x5);
+-		intel_de_write(display, ICL_PORT_TX_DW2_GRP(phy), tmp);
++		lkf_dsi_de_write(display, ICL_PORT_TX_DW2_GRP(phy), tmp);
+ 
+ 		/* For EHL, TGL, set latency optimization for PCS_DW1 lanes */
+ 		if (display->platform.jasperlake || display->platform.elkhartlake ||
+@@ -507,7 +541,7 @@
+ 	for_each_dsi_phy(phy, intel_dsi->phys) {
+ 		tmp = intel_de_read(display, ICL_PORT_TX_DW5_LN(0, phy));
+ 		tmp &= ~TX_TRAINING_EN;
+-		intel_de_write(display, ICL_PORT_TX_DW5_GRP(phy), tmp);
++		lkf_dsi_de_write(display, ICL_PORT_TX_DW5_GRP(phy), tmp);
+ 		intel_de_rmw(display, ICL_PORT_TX_DW5_AUX(phy), TX_TRAINING_EN, 0);
+ 	}
+ 
+@@ -518,11 +552,108 @@
+ 	for_each_dsi_phy(phy, intel_dsi->phys) {
+ 		tmp = intel_de_read(display, ICL_PORT_TX_DW5_LN(0, phy));
+ 		tmp |= TX_TRAINING_EN;
+-		intel_de_write(display, ICL_PORT_TX_DW5_GRP(phy), tmp);
++		lkf_dsi_de_write(display, ICL_PORT_TX_DW5_GRP(phy), tmp);
+ 		intel_de_rmw(display, ICL_PORT_TX_DW5_AUX(phy), 0, TX_TRAINING_EN);
+ 	}
+ }
+ 
++/*
++ * Local hack for Lakefield (8086:9840, ThinkPad X1 Fold): its combo PHY lanes
++ * are laid out differently from ICL (5 TX blocks 0x200 apart, different field
++ * layout), so the ICL lane programming above leaves the DSI link unable to
++ * carry video. Restore the TX lane configuration the firmware (GOP) programs,
++ * captured from a working boot and verified by writing it back live.
++ *
++ * Per the Lakefield PRMs (Vol 12, DSI enable sequence and its register list),
++ * these are not combo PHY registers at all: LKF's DSI PHY is a MIPI D-PHY, and
++ * the table is its five per-lane DBBUDLN (dbbs_udln_unicast[4:0]) register
++ * groups, at 0x162280 + n * 0x200 (n = 0..4). Within a group: +0x08
++ * DBBUDLN_SOFT_RST_CTL (0x162688), +0x14 DBBUDLN_MST_SLV_INIT_CTL (all 1 here,
++ * the PRM's "Master/Slave Initialization control for 1" step), +0x18/+0x1c/+0x20
++ * DBBUDLN_TX_TIMING_CTL0/1/2. DBBUDLN_CLK_CTL (+0x04) is not captured. The
++ * +0x10 entries (0x162290/0x162890/0x162a90) are not identified in the PRM.
++ */
++static const struct { u32 reg, val; } lkf_dsi_phy_tx_fw[] = {
++	{ 0x162290, 0x00001c0b },
++	{ 0x162294, 0x00000001 },
++	{ 0x162298, 0x0c1a0808 },
++	{ 0x16229c, 0x0a00001a },
++	{ 0x1622a0, 0x017f0001 },
++	{ 0x162494, 0x00000001 },
++	{ 0x162498, 0x0c1a0808 },
++	{ 0x16249c, 0x0a00001a },
++	{ 0x1624a0, 0x017f0001 },
++	{ 0x162688, 0x00000000 },
++	{ 0x162694, 0x00000001 },
++	{ 0x162698, 0x0c350808 },
++	{ 0x16269c, 0x0a001a1a },
++	{ 0x1626a0, 0x017f0001 },
++	{ 0x162890, 0x00000c0b },
++	{ 0x162894, 0x00000001 },
++	{ 0x162898, 0x0c1a0808 },
++	{ 0x16289c, 0x0a00001a },
++	{ 0x1628a0, 0x017f0001 },
++	{ 0x162a90, 0x00000c0b },
++	{ 0x162a94, 0x00000001 },
++	{ 0x162a98, 0x0c1a0808 },
++	{ 0x162a9c, 0x0a00001a },
++	{ 0x162aa0, 0x017f0001 },
++};
++
++/*
++ * 0x162030 (i915's ICL_PORT_CL_DW12(PHY_A)) is the D-PHY's common building
++ * block register CBBS_CLOCK_CTRL_REG (cbbs1_unicast, offset 0x30 in the CBBS
++ * group). The bits below are set by the firmware and lost when the display
++ * goes through DC9 (suspend). Without them the DSI link
++ * never becomes ready after resume. Found by diffing pre/post-suspend state and
++ * writing values back live. Bit 0 (aux lane enable) belongs to i915; untouched.
++ */
++#define LKF_CL_DW12_MASK	0x0c018c00
++#define LKF_CL_DW12_FW		0x0c018000
++
++static bool lkf_dsi_skip_combo_reg(struct intel_display *display, intel_reg_t reg)
++{
++	int i;
++
++	if (!READ_ONCE(lkf_skip_combo_lanes) ||
++	    to_pci_dev(display->drm->dev)->device != 0x9840)
++		return false;
++
++	for (i = 0; i < ARRAY_SIZE(lkf_dsi_phy_tx_fw); i++)
++		if (lkf_dsi_phy_tx_fw[i].reg == intel_reg_offset(reg))
++			return true;
++
++	return false;
++}
++
++static void lkf_dsi_restore_phy_cl(struct intel_encoder *encoder)
++{
++	struct intel_display *display = to_intel_display(encoder);
++
++	if (to_pci_dev(display->drm->dev)->device != 0x9840)
++		return;
++
++	intel_de_rmw(display, ICL_PORT_CL_DW12(PHY_A),
++		     LKF_CL_DW12_MASK, LKF_CL_DW12_FW);
++}
++
++static void lkf_dsi_restore_phy_tx(struct intel_encoder *encoder)
++{
++	struct intel_display *display = to_intel_display(encoder);
++	int i;
++
++	if (to_pci_dev(display->drm->dev)->device != 0x9840)
++		return;
++
++	lkf_dsi_restore_phy_cl(encoder);
++
++	for (i = 0; i < ARRAY_SIZE(lkf_dsi_phy_tx_fw); i++)
++		intel_de_write(display, _MMIO(lkf_dsi_phy_tx_fw[i].reg),
++			       lkf_dsi_phy_tx_fw[i].val);
++	drm_dbg_kms(display->drm, "LKF: restored %zu firmware DSI PHY TX registers\n",
++		    ARRAY_SIZE(lkf_dsi_phy_tx_fw));
++}
++
+ static void gen11_dsi_enable_ddi_buffer(struct intel_encoder *encoder)
+ {
+ 	struct intel_display *display = to_intel_display(encoder);
+@@ -1137,6 +1268,9 @@
+ gen11_dsi_enable_port_and_phy(struct intel_encoder *encoder,
+ 			      const struct intel_crtc_state *crtc_state)
+ {
++	/* LKF: firmware common-lane config lost in DC9 must be back before lanes power up */
++	lkf_dsi_restore_phy_cl(encoder);
++
+ 	/* step 4a: power up all lanes of the DDI used by DSI */
+ 	gen11_dsi_power_up_lanes(encoder);
+ 
+@@ -1145,6 +1279,7 @@
+ 
+ 	/* step 4c: configure voltage swing and skew */
+ 	gen11_dsi_voltage_swing_program_seq(encoder);
++	lkf_dsi_restore_phy_tx(encoder);
+ 
+ 	/* setup D-PHY timings */
+ 	gen11_dsi_setup_dphy_timings(encoder, crtc_state);
+@@ -1304,6 +1439,9 @@
+ 
+ 	intel_panel_prepare(crtc_state, conn_state);
+ 
++	/* LKF: re-apply once the link is running (the state verified live) */
++	lkf_dsi_restore_phy_tx(encoder);
++
+ 	intel_crtc_vblank_on(crtc_state);
+ }
+ 
+@@ -1488,16 +1626,89 @@
+ 	intel_dsi->panel_power_off_time = ktime_get_boottime();
+ }
+ 
++/*
++ * local hack: X1 Fold half-screen mode. With the keyboard lying on the lower half
++ * of the panel, only the other half is visible. ACPI \_SB.DEVD.GDSZ gives that area
++ * as {0, 1006, 1536, 1042} in panel pixels: the last 1042 rows (the panel is mounted
++ * upside down, so that is the physical top), which reaches 18 rows past the fold at
++ * row 1024, where the picture is distorted. Offer a 1536x1032 mode with the panel's
++ * own timings instead; when it is used, the pipe scaler places the picture 1:1 on the
++ * last 1032 rows (reaching 8 rows into the fold; chosen by eye) and the rest of the
++ * panel stays black (pipe bottom color). The height must be a multiple of 8: compositors
++ * need a whole logical size at the 1.6 scale used full-screen (1032 -> 645). Switching
++ * between the two modes is a fastset (pipe_src and pfit change, the timings don't).
++ */
++#define LKF_HALF_VDISPLAY	1032
++
++static bool lkf_is_half_mode(struct intel_display *display,
++			     const struct drm_display_mode *fixed, int w, int h)
++{
++	return to_pci_dev(display->drm->dev)->device == 0x9840 &&
++	       fixed && fixed->vdisplay > LKF_HALF_VDISPLAY &&
++	       w == fixed->hdisplay && h == LKF_HALF_VDISPLAY;
++}
++
++static int gen11_dsi_get_modes(struct drm_connector *connector)
++{
++	struct intel_display *display = to_intel_display(connector->dev);
++	struct intel_connector *intel_connector = to_intel_connector(connector);
++	const struct drm_display_mode *fixed =
++		intel_panel_preferred_fixed_mode(intel_connector);
++	struct drm_display_mode *mode;
++	int num_modes;
++
++	num_modes = intel_dsi_get_modes(connector);
++
++	if (to_pci_dev(display->drm->dev)->device != 0x9840 ||
++	    !fixed || fixed->vdisplay <= LKF_HALF_VDISPLAY)
++		return num_modes;
++
++	mode = drm_mode_duplicate(connector->dev, fixed);
++	if (!mode)
++		return num_modes;
++	mode->vdisplay = LKF_HALF_VDISPLAY;
++	mode->type &= ~DRM_MODE_TYPE_PREFERRED;
++	drm_mode_set_name(mode);
++	drm_mode_probed_add(connector, mode);
++
++	return num_modes + 1;
++}
++
++static void lkf_place_half_mode(struct intel_crtc_state *crtc_state,
++				struct intel_connector *connector)
++{
++	struct intel_display *display = to_intel_display(crtc_state);
++	const struct drm_display_mode *adjusted_mode = &crtc_state->hw.adjusted_mode;
++	int w = drm_rect_width(&crtc_state->pipe_src);
++	int h = drm_rect_height(&crtc_state->pipe_src);
++
++	if (!crtc_state->pch_pfit.enabled ||
++	    !lkf_is_half_mode(display, intel_panel_preferred_fixed_mode(connector), w, h))
++		return;
++
++	drm_rect_init(&crtc_state->pch_pfit.dst, 0,
++		      adjusted_mode->crtc_vdisplay - h, w, h);
++}
++
+ static enum drm_mode_status gen11_dsi_mode_valid(struct drm_connector *connector,
+ 						 const struct drm_display_mode *mode)
+ {
+ 	struct intel_display *display = to_intel_display(connector->dev);
+ 	enum drm_mode_status status;
+ 
++	const struct drm_display_mode *fixed =
++		intel_panel_preferred_fixed_mode(to_intel_connector(connector));
++
+ 	status = intel_cpu_transcoder_mode_valid(display, mode);
+ 	if (status != MODE_OK)
+ 		return status;
+ 
++	/* local hack: intel_panel_mode_valid() only takes the fixed mode's size */
++	if (lkf_is_half_mode(display, fixed, mode->hdisplay, mode->vdisplay) &&
++	    mode->clock == fixed->clock && mode->htotal == fixed->htotal &&
++	    mode->vtotal == fixed->vtotal)
++		return MODE_OK;
++
+ 	/* FIXME: DSC? */
+ 	return intel_dsi_mode_valid(connector, mode);
+ }
+@@ -1623,6 +1834,10 @@
+ 	bool use_dsc;
+ 	int ret;
+ 
++	/* local hack: LKF (has_dsc cleared) never compresses */
++	if (!HAS_DSC(display))
++		return 0;
++
+ 	use_dsc = intel_bios_get_dsc_params(encoder, crtc_state, dsc_max_bpc);
+ 	if (!use_dsc)
+ 		return 0;
+@@ -1678,6 +1893,7 @@
+ 	ret = intel_pfit_compute_config(pipe_config, conn_state);
+ 	if (ret)
+ 		return ret;
++	lkf_place_half_mode(pipe_config, intel_connector);
+ 
+ 	adjusted_mode->flags = 0;
+ 
+@@ -1797,7 +2013,7 @@
+ };
+ 
+ static const struct drm_connector_helper_funcs gen11_dsi_connector_helper_funcs = {
+-	.get_modes = intel_dsi_get_modes,
++	.get_modes = gen11_dsi_get_modes,
+ 	.mode_valid = gen11_dsi_mode_valid,
+ 	.atomic_check = intel_digital_connector_atomic_check,
+ };
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_combo_phy.c b/display/intel_combo_phy.c
+--- a/display/intel_combo_phy.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_combo_phy.c	2026-09-29 22:59:33.841437902 +0800
+@@ -3,6 +3,8 @@
+  * Copyright © 2018 Intel Corporation
+  */
+ 
++#include <linux/pci.h>
++
+ #include <drm/drm_print.h>
+ 
+ #include "intel_combo_phy.h"
+@@ -54,6 +56,15 @@
+ 	},
+ };
+ 
++/*
++ * Local hack: Lakefield (8086:9840) combo PHYs have no COMP block at the ICL
++ * offsets (reads return 0xffffffff), so skip COMP/procmon programming and checks.
++ */
++static bool lkf_phy_no_comp(struct intel_display *display)
++{
++	return to_pci_dev(display->drm->dev)->device == 0x9840;
++}
++
+ static const struct icl_procmon *
+ icl_get_procmon_ref_values(struct intel_display *display, enum phy phy)
+ {
+@@ -115,6 +126,9 @@
+ 	const struct icl_procmon *procmon;
+ 	bool ret;
+ 
++	if (lkf_phy_no_comp(display))
++		return true;
++
+ 	procmon = icl_get_procmon_ref_values(display, phy);
+ 
+ 	ret = check_phy_reg(display, phy, ICL_PORT_COMP_DW1(phy),
+@@ -238,8 +252,9 @@
+ 	ret &= icl_verify_procmon_ref_values(display, phy);
+ 
+ 	if (phy_is_master(display, phy)) {
+-		ret &= check_phy_reg(display, phy, ICL_PORT_COMP_DW8(phy),
+-				     IREFGEN, IREFGEN);
++		if (!lkf_phy_no_comp(display))
++			ret &= check_phy_reg(display, phy, ICL_PORT_COMP_DW8(phy),
++					     IREFGEN, IREFGEN);
+ 
+ 		if (display->platform.jasperlake || display->platform.elkhartlake) {
+ 			if (ehl_vbt_ddi_d_present(display))
+@@ -317,11 +332,12 @@
+ 		if (icl_combo_phy_verify_state(display, phy))
+ 			continue;
+ 
+-		procmon = icl_get_procmon_ref_values(display, phy);
++		procmon = lkf_phy_no_comp(display) ? NULL :
++			icl_get_procmon_ref_values(display, phy);
+ 
+ 		drm_dbg_kms(display->drm,
+ 			    "Initializing combo PHY %c (Voltage/Process Info : %s)\n",
+-			    phy_name(phy), procmon->name);
++			    phy_name(phy), procmon ? procmon->name : "n/a (LKF)");
+ 
+ 		if (!has_phy_misc(display, phy))
+ 			goto skip_phy_misc;
+@@ -360,13 +376,15 @@
+ 			intel_de_write(display, ICL_PORT_PCS_DW1_GRP(phy), val);
+ 		}
+ 
+-		icl_set_procmon_ref_values(display, phy);
++		if (!lkf_phy_no_comp(display)) {
++			icl_set_procmon_ref_values(display, phy);
+ 
+-		if (phy_is_master(display, phy))
+-			intel_de_rmw(display, ICL_PORT_COMP_DW8(phy),
+-				     0, IREFGEN);
++			if (phy_is_master(display, phy))
++				intel_de_rmw(display, ICL_PORT_COMP_DW8(phy),
++					     0, IREFGEN);
+ 
+-		intel_de_rmw(display, ICL_PORT_COMP_DW0(phy), 0, COMP_INIT);
++			intel_de_rmw(display, ICL_PORT_COMP_DW0(phy), 0, COMP_INIT);
++		}
+ 		intel_de_rmw(display, ICL_PORT_CL_DW5(phy),
+ 			     0, CL_POWER_DOWN_ENABLE);
+ 	}
+@@ -402,7 +420,8 @@
+ 			     ICL_PHY_MISC_DE_IO_COMP_PWR_DOWN);
+ 
+ skip_phy_misc:
+-		intel_de_rmw(display, ICL_PORT_COMP_DW0(phy), COMP_INIT, 0);
++		if (!lkf_phy_no_comp(display))
++			intel_de_rmw(display, ICL_PORT_COMP_DW0(phy), COMP_INIT, 0);
+ 	}
+ }
+ 
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_display_device.c b/display/intel_display_device.c
+--- a/display/intel_display_device.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_display_device.c	2026-10-05 22:35:58.291942860 +0800
+@@ -1481,6 +1481,7 @@
+ 	INTEL_WHL_IDS(INTEL_DISPLAY_DEVICE, &cfl_desc),
+ 	INTEL_CML_IDS(INTEL_DISPLAY_DEVICE, &cml_desc),
+ 	INTEL_ICL_IDS(INTEL_DISPLAY_DEVICE, &icl_desc),
++	INTEL_DISPLAY_DEVICE(0x9840, &icl_desc), /* Lakefield (LKF), local hack: treat as ICL */
+ 	INTEL_EHL_IDS(INTEL_DISPLAY_DEVICE, &ehl_desc),
+ 	INTEL_JSL_IDS(INTEL_DISPLAY_DEVICE, &jsl_desc),
+ 	INTEL_TGL_IDS(INTEL_DISPLAY_DEVICE, &tgl_desc),
+@@ -1795,6 +1796,24 @@
+ 	if (display->platform.icelake_port_f)
+ 		display_runtime->port_mask |= BIT(PORT_F);
+ 
++	/*
++	 * Local hack: Lakefield (8086:9840) shares ICL's display description but
++	 * has no eDP transcoder (its panel is on a DSI transcoder). Without
++	 * this, the readout reads TRANS_DDI_FUNC_CTL(TRANSCODER_EDP) (0x6f400),
++	 * which isn't claimed by anything.
++	 */
++	if (to_pci_dev(display->drm->dev)->device == 0x9840) {
++		display_runtime->cpu_transcoder_mask &= ~BIT(TRANSCODER_EDP);
++
++		/*
++		 * Also no DSC/joiner: the panel is uncompressed, and ICL's
++		 * shared DSS_CTL1/2 (0x67400/0x67404) don't exist on LKF
++		 * (per-pipe PIPE_DSS_CTL instead, Vol 12). Touching them in
++		 * the resume readout made the next s2idle cycle hang.
++		 */
++		display_runtime->has_dsc = 0;
++	}
++
+ 	/* Wa_14011765242: adl-s A0,A1 */
+ 	if (intel_display_wa(display, INTEL_DISPLAY_WA_14011765242))
+ 		for_each_pipe(display, pipe)
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_display_irq.c b/display/intel_display_irq.c
+--- a/display/intel_display_irq.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_display_irq.c	2026-10-04 20:23:03.730269557 +0800
+@@ -3,6 +3,8 @@
+  * Copyright © 2023 Intel Corporation
+  */
+ 
++#include <linux/pci.h>
++
+ #include <drm/drm_print.h>
+ #include <drm/drm_vblank.h>
+ #include <drm/intel/intel_gmd_interrupt_regs.h>
+@@ -31,6 +33,15 @@
+ #include "intel_psr.h"
+ #include "intel_psr_regs.h"
+ 
++/*
++ * Local hack: Lakefield (8086:9840) has a PSR_IMR/IIR per transcoder (0x60814,
++ * Vol 2c), the layout i915 uses from gen12 on, and no EDP_PSR_IMR (0x64834).
++ */
++static bool lkf_psr_irq_per_trans(struct intel_display *display)
++{
++	return to_pci_dev(display->drm->dev)->device == 0x9840;
++}
++
+ static void irq_reset(struct intel_display *display, struct intel_irq_regs regs)
+ {
+ 	intel_de_write(display, regs.imr, 0xffffffff);
+@@ -1291,7 +1302,7 @@
+ 		for_each_intel_encoder_with_psr(display->drm, encoder) {
+ 			struct intel_dp *intel_dp = enc_to_intel_dp(encoder);
+ 
+-			if (DISPLAY_VER(display) >= 12)
++			if (DISPLAY_VER(display) >= 12 || lkf_psr_irq_per_trans(display))
+ 				iir_reg = TRANS_PSR_IIR(display,
+ 							intel_dp->psr.transcoder);
+ 			else
+@@ -2208,7 +2219,7 @@
+ 
+ 	intel_de_write(display, GEN11_DISPLAY_INT_CTL, 0);
+ 
+-	if (DISPLAY_VER(display) >= 12) {
++	if (DISPLAY_VER(display) >= 12 || lkf_psr_irq_per_trans(display)) {
+ 		enum transcoder trans;
+ 
+ 		for_each_cpu_transcoder_masked(display, trans, trans_mask) {
+@@ -2455,7 +2466,7 @@
+ 	else if (display->platform.broadwell)
+ 		de_port_enables |= BDW_DE_PORT_HOTPLUG_MASK;
+ 
+-	if (DISPLAY_VER(display) >= 12) {
++	if (DISPLAY_VER(display) >= 12 || lkf_psr_irq_per_trans(display)) {
+ 		enum transcoder trans;
+ 
+ 		for_each_cpu_transcoder_masked(display, trans, trans_mask) {
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_display_power.c b/display/intel_display_power.c
+--- a/display/intel_display_power.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_display_power.c	2026-10-05 23:57:11.995507005 +0800
+@@ -982,6 +982,18 @@
+ 	if (!display->params.disable_power_well)
+ 		max_dc = 0;
+ 
++	/*
++	 * local hack: on Lakefield the display reaching DC5 freezes the whole
++	 * machine right after resume from s2idle with the display off. Default
++	 * to no DC states (what enable_dc=0 gives; DC9 above stays allowed);
++	 * an explicit i915.enable_dc=N still overrides.
++	 */
++	if (to_pci_dev(display->drm->dev)->device == 0x9840 && enable_dc == -1) {
++		drm_info(display->drm,
++			 "Lakefield: display DC states disabled by default (DC5 freezes on resume); i915.enable_dc=N overrides\n");
++		enable_dc = 0;
++	}
++
+ 	if (enable_dc >= 0 && enable_dc <= max_dc) {
+ 		requested_dc = enable_dc;
+ 	} else if (enable_dc == -1) {
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_display_power_map.c b/display/intel_display_power_map.c
+--- a/display/intel_display_power_map.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_display_power_map.c	2026-10-04 20:18:06.177794554 +0800
+@@ -3,6 +3,8 @@
+  * Copyright © 2022 Intel Corporation
+  */
+ 
++#include <linux/pci.h>
++
+ #include <drm/drm_print.h>
+ #include <drm/intel/vlv_iosf_sb_regs.h>
+ 
+@@ -791,6 +793,84 @@
+ 	I915_PW_DESCRIPTORS(icl_power_wells_main),
+ };
+ 
++/*
++ * Local hack for Lakefield (8086:9840): the display has power wells 1, 3, 4 and
++ * 5 only; PWR_WELL_CTL bits 3:2 (ICL's PW_2) are reserved (Vol 12, "LKF1
++ * Sequences for Power Wells"). So this is ICL's list without PW_2, and PW_3
++ * takes over PW_2's domains (ICL_PW_2_POWER_DOMAINS = ICL_PW_3_POWER_DOMAINS
++ * + TRANSCODER_VDSC_PW2, so PW_3 only gains the VDSC one). DC_off keeps
++ * ICL_PW_2_POWER_DOMAINS as a plain domain set; that is not a PW_2 reference.
++ */
++#define LKF_PW_3_POWER_DOMAINS \
++	ICL_PW_3_POWER_DOMAINS, \
++	POWER_DOMAIN_TRANSCODER_VDSC_PW2
++
++I915_DECL_PW_DOMAINS(lkf_pwdoms_pw_3,
++	LKF_PW_3_POWER_DOMAINS,
++	POWER_DOMAIN_INIT);
++
++static const struct i915_power_well_desc lkf_power_wells_main[] = {
++	{
++		.instances = &I915_PW_INSTANCES(
++			I915_PW("DC_off", &icl_pwdoms_dc_off,
++				.id = SKL_DISP_DC_OFF),
++		),
++		.ops = &gen9_dc_off_power_well_ops,
++	}, {
++		.instances = &I915_PW_INSTANCES(
++			I915_PW("PW_3", &lkf_pwdoms_pw_3,
++				.hsw.idx = ICL_PW_CTL_IDX_PW_3,
++				.id = ICL_DISP_PW_3),
++		),
++		.ops = &hsw_power_well_ops,
++		.irq_pipe_mask = BIT(PIPE_B),
++		.has_fuses = true,
++	}, {
++		.instances = &I915_PW_INSTANCES(
++			I915_PW("DDI_IO_A", &glk_pwdoms_ddi_io_a, .hsw.idx = ICL_PW_CTL_IDX_DDI_A),
++			I915_PW("DDI_IO_B", &glk_pwdoms_ddi_io_b, .hsw.idx = ICL_PW_CTL_IDX_DDI_B),
++			I915_PW("DDI_IO_C", &glk_pwdoms_ddi_io_c, .hsw.idx = ICL_PW_CTL_IDX_DDI_C),
++			I915_PW("DDI_IO_D", &icl_pwdoms_ddi_io_d, .hsw.idx = ICL_PW_CTL_IDX_DDI_D),
++			I915_PW("DDI_IO_E", &icl_pwdoms_ddi_io_e, .hsw.idx = ICL_PW_CTL_IDX_DDI_E),
++			I915_PW("DDI_IO_F", &icl_pwdoms_ddi_io_f, .hsw.idx = ICL_PW_CTL_IDX_DDI_F),
++		),
++		.ops = &icl_ddi_power_well_ops,
++	}, {
++		.instances = &I915_PW_INSTANCES(
++			I915_PW("AUX_A", &icl_pwdoms_aux_a, .hsw.idx = ICL_PW_CTL_IDX_AUX_A),
++			I915_PW("AUX_B", &icl_pwdoms_aux_b, .hsw.idx = ICL_PW_CTL_IDX_AUX_B),
++			I915_PW("AUX_C", &icl_pwdoms_aux_c, .hsw.idx = ICL_PW_CTL_IDX_AUX_C),
++			I915_PW("AUX_D", &icl_pwdoms_aux_d, .hsw.idx = ICL_PW_CTL_IDX_AUX_D),
++			I915_PW("AUX_E", &icl_pwdoms_aux_e, .hsw.idx = ICL_PW_CTL_IDX_AUX_E),
++			I915_PW("AUX_F", &icl_pwdoms_aux_f, .hsw.idx = ICL_PW_CTL_IDX_AUX_F),
++		),
++		.ops = &icl_aux_power_well_ops,
++	}, {
++		.instances = &I915_PW_INSTANCES(
++			I915_PW("AUX_TBT1", &icl_pwdoms_aux_tbt1, .hsw.idx = ICL_PW_CTL_IDX_AUX_TBT1),
++			I915_PW("AUX_TBT2", &icl_pwdoms_aux_tbt2, .hsw.idx = ICL_PW_CTL_IDX_AUX_TBT2),
++			I915_PW("AUX_TBT3", &icl_pwdoms_aux_tbt3, .hsw.idx = ICL_PW_CTL_IDX_AUX_TBT3),
++			I915_PW("AUX_TBT4", &icl_pwdoms_aux_tbt4, .hsw.idx = ICL_PW_CTL_IDX_AUX_TBT4),
++		),
++		.ops = &icl_aux_power_well_ops,
++		.is_tc_tbt = true,
++	}, {
++		.instances = &I915_PW_INSTANCES(
++			I915_PW("PW_4", &icl_pwdoms_pw_4,
++				.hsw.idx = ICL_PW_CTL_IDX_PW_4),
++		),
++		.ops = &hsw_power_well_ops,
++		.irq_pipe_mask = BIT(PIPE_C),
++		.has_fuses = true,
++	},
++};
++
++static const struct i915_power_well_desc_list lkf_power_wells[] = {
++	I915_PW_DESCRIPTORS(i9xx_power_wells_always_on),
++	I915_PW_DESCRIPTORS(icl_power_wells_pw_1),
++	I915_PW_DESCRIPTORS(lkf_power_wells_main),
++};
++
+ #define TGL_PW_5_POWER_DOMAINS \
+ 	POWER_DOMAIN_PIPE_D, \
+ 	POWER_DOMAIN_PIPE_PANEL_FITTER_D, \
+@@ -1885,6 +1965,8 @@
+ 		return set_power_wells(power_domains, rkl_power_wells);
+ 	else if (DISPLAY_VER(display) == 12)
+ 		return set_power_wells(power_domains, tgl_power_wells);
++	else if (DISPLAY_VER(display) == 11 && to_pci_dev(display->drm->dev)->device == 0x9840)
++		return set_power_wells(power_domains, lkf_power_wells); /* local hack: LKF has no PW_2 */
+ 	else if (DISPLAY_VER(display) == 11)
+ 		return set_power_wells(power_domains, icl_power_wells);
+ 	else if (display->platform.geminilake)
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_display_power_well.c b/display/intel_display_power_well.c
+--- a/display/intel_display_power_well.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_display_power_well.c	2026-10-04 20:18:13.621616953 +0800
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/iopoll.h>
++#include <linux/pci.h>
+ 
+ #include <drm/drm_print.h>
+ #include <drm/intel/intel_pcode_regs.h>
+@@ -890,6 +891,8 @@
+ 	/* Power wells at this level and above must be disabled for DC5 entry */
+ 	if (DISPLAY_VER(display) == 12)
+ 		high_pg = ICL_DISP_PW_3;
++	else if (to_pci_dev(display->drm->dev)->device == 0x9840)
++		high_pg = ICL_DISP_PW_3; /* local hack: LKF has no PW_2 */
+ 	else
+ 		high_pg = SKL_DISP_PW_2;
+ 
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_dpll_mgr.c b/display/intel_dpll_mgr.c
+--- a/display/intel_dpll_mgr.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_dpll_mgr.c	2026-10-04 20:18:36.991231020 +0800
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <linux/math.h>
++#include <linux/pci.h>
+ #include <linux/string_helpers.h>
+ 
+ #include <drm/drm_print.h>
+@@ -2924,7 +2925,11 @@
+ 	hw_state->cfgcr0 = DPLL_CFGCR0_DCO_FRACTION(dco_fraction) |
+ 			    pll_params->dco_integer;
+ 
+-	hw_state->cfgcr1 = DPLL_CFGCR1_QDIV_RATIO(pll_params->qdiv_ratio) |
++	/* local hack (LKF only): ratio is ignored when QDIV mode is off; write 0 like the
++	 * firmware does so the BIOS state compares equal and fastset works. */
++	hw_state->cfgcr1 = DPLL_CFGCR1_QDIV_RATIO(
++				(to_pci_dev(display->drm->dev)->device == 0x9840 &&
++				 !pll_params->qdiv_mode) ? 0 : pll_params->qdiv_ratio) |
+ 			    DPLL_CFGCR1_QDIV_MODE(pll_params->qdiv_mode) |
+ 			    DPLL_CFGCR1_KDIV(pll_params->kdiv) |
+ 			    DPLL_CFGCR1_PDIV(pll_params->pdiv);
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_pch.c b/display/intel_pch.c
+--- a/display/intel_pch.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_pch.c	2026-09-29 16:31:20.181603300 +0800
+@@ -34,6 +34,7 @@
+ #define INTEL_PCH_TGP_DEVICE_ID_TYPE		0xA080
+ #define INTEL_PCH_TGP2_DEVICE_ID_TYPE		0x4380
+ #define INTEL_PCH_JSP_DEVICE_ID_TYPE		0x4D80
++#define INTEL_PCH_LKF_DEVICE_ID_TYPE		0x9880 /* local hack */
+ #define INTEL_PCH_ADP_DEVICE_ID_TYPE		0x7A80
+ #define INTEL_PCH_ADP2_DEVICE_ID_TYPE		0x5180
+ #define INTEL_PCH_ADP3_DEVICE_ID_TYPE		0x7A00
+@@ -204,6 +205,10 @@
+ 					    display->platform.elkhartlake));
+ 		/* JSP is ICP compatible */
+ 		return PCH_ICP;
++	case INTEL_PCH_LKF_DEVICE_ID_TYPE:
++		drm_dbg_kms(display->drm, "Found Lakefield PCH\n");
++		/* local hack: assume LKF PCH is ICP compatible */
++		return PCH_ICP;
+ 	case INTEL_PCH_ADP_DEVICE_ID_TYPE:
+ 	case INTEL_PCH_ADP2_DEVICE_ID_TYPE:
+ 	case INTEL_PCH_ADP3_DEVICE_ID_TYPE:
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_vblank.c b/display/intel_vblank.c
+--- a/display/intel_vblank.c	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_vblank.c	2026-10-05 22:35:58.300187799 +0800
+@@ -4,6 +4,9 @@
+  */
+ 
+ #include <linux/iopoll.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/pci.h>
+ 
+ #include <drm/drm_print.h>
+ #include <drm/drm_vblank.h>
+@@ -19,6 +22,15 @@
+ #include "intel_vrr.h"
+ 
+ /*
++ * Local hack for Lakefield (8086:9840): runtime switch for the DSI vblank
++ * evasion workaround in intel_vblank_evade().
++ */
++static bool lkf_dsi_vblank_wa;
++module_param_named(lkf_dsi_vblank_wa, lkf_dsi_vblank_wa, bool, 0644);
++MODULE_PARM_DESC(lkf_dsi_vblank_wa,
++		 "Lakefield DSI: wait out the first vblank line before an atomic update (default: false)");
++
++/*
+  * This timing diagram depicts the video signal in and
+  * around the vertical blanking period.
+  *
+@@ -695,6 +707,10 @@
+ 				  display->platform.cherryview) &&
+ 		intel_crtc_has_type(new_crtc_state, INTEL_OUTPUT_DSI);
+ 
++	/* local hack: Lakefield DSI behaves like VLV/CHV DSI here */
++	evade->lkf_dsi_wa = to_pci_dev(display->drm->dev)->device == 0x9840 &&
++		intel_crtc_has_type(new_crtc_state, INTEL_OUTPUT_DSI);
++
+ 	/* TODO: maybe just use the active timings here? */
+ 	crtc_state = pre_commit_crtc_state(old_crtc_state, new_crtc_state);
+ 
+@@ -791,6 +807,24 @@
+ 	while (evade->need_vlv_dsi_wa && scanline == evade->vblank_start)
+ 		scanline = intel_get_crtc_scanline(crtc);
+ 
++	/*
++	 * Local hack: Lakefield DSI shows the same pattern ("Atomic update
++	 * failure ... scanline start/end == vblank_start" with the vblank
++	 * counter ticking inside that one line). Same cure, but bounded: a line
++	 * is ~8 us here, so if the counter is stuck on vblank_start give up
++	 * after 100 us instead of spinning with interrupts off. The wait is
++	 * relative to evade->vblank_start, so it is the same for the 1536x1032
++	 * half mode (same timings, only the pfit window differs).
++	 */
++	if (evade->lkf_dsi_wa && READ_ONCE(lkf_dsi_vblank_wa) &&
++	    scanline == evade->vblank_start) {
++		u64 deadline = ktime_get_ns() + 100 * NSEC_PER_USEC;
++
++		while (scanline == evade->vblank_start &&
++		       ktime_get_ns() < deadline)
++			scanline = intel_get_crtc_scanline(crtc);
++	}
++
+ 	return scanline;
+ }
+ 
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/display/intel_vblank.h b/display/intel_vblank.h
+--- a/display/intel_vblank.h	2026-09-11 17:51:26.000000000 +0800
++++ b/display/intel_vblank.h	2026-10-05 21:37:16.583824347 +0800
+@@ -19,6 +19,7 @@
+ 	struct intel_crtc *crtc;
+ 	int min, max, vblank_start;
+ 	bool need_vlv_dsi_wa;
++	bool lkf_dsi_wa; /* local hack: Lakefield DSI, see intel_vblank_evade() */
+ };
+ 
+ int intel_mode_vdisplay(const struct drm_display_mode *mode);
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/i915_getparam.c b/i915_getparam.c
+--- a/i915_getparam.c	2026-09-11 17:51:26.000000000 +0800
++++ b/i915_getparam.c	2026-10-04 20:30:56.359466004 +0800
+@@ -33,6 +33,14 @@
+ 		return -ENODEV;
+ 	case I915_PARAM_CHIPSET_ID:
+ 		value = pdev->device;
++		/*
++		 * local hack: userspace (intel-media-driver, Mesa) has no
++		 * Lakefield (0x9840) entry; Ice Lake GT2 (0x8a52) is the
++		 * matching configuration. Mesa already sees 0x8a52 through
++		 * the lkf-mesa-pciid sysfs shim.
++		 */
++		if (pdev->device == 0x9840)
++			value = 0x8a52;
+ 		break;
+ 	case I915_PARAM_REVISION:
+ 		value = pdev->revision;
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x modules.order -x Module.symvers a/i915_pci.c b/i915_pci.c
+--- a/i915_pci.c	2026-09-11 17:51:26.000000000 +0800
++++ b/i915_pci.c	2026-09-30 10:59:42.281357132 +0800
+@@ -614,6 +614,19 @@
+ 		BIT(RCS0) | BIT(BCS0) | BIT(VECS0) | BIT(VCS0) | BIT(VCS2),
+ };
+ 
++/*
++ * Local hack for Lakefield (8086:9840): ICL, but the GPU only translates 36-bit
++ * PPGTT addresses (like EHL/JSL). Batches placed at or above 64G make the CS
++ * fetch from the wrong pages and hang, which is what Mesa does with 48 bits.
++ */
++static const struct intel_device_info lkf_info = {
++	GEN11_FEATURES,
++	PLATFORM(INTEL_ICELAKE),
++	.platform_engine_mask =
++		BIT(RCS0) | BIT(BCS0) | BIT(VECS0) | BIT(VCS0) | BIT(VCS2),
++	.__runtime.ppgtt_size = 36,
++};
++
+ static const struct intel_device_info ehl_info = {
+ 	GEN11_FEATURES,
+ 	PLATFORM(INTEL_ELKHARTLAKE),
+@@ -853,6 +866,7 @@
+ 	INTEL_CML_U_GT1_IDS(INTEL_VGA_DEVICE, &cml_gt1_info),
+ 	INTEL_CML_U_GT2_IDS(INTEL_VGA_DEVICE, &cml_gt2_info),
+ 	INTEL_ICL_IDS(INTEL_VGA_DEVICE, &icl_info),
++	INTEL_VGA_DEVICE(0x9840, &lkf_info), /* Lakefield GT2 (LKF), local hack: ICL w/ 36-bit PPGTT */
+ 	INTEL_EHL_IDS(INTEL_VGA_DEVICE, &ehl_info),
+ 	INTEL_JSL_IDS(INTEL_VGA_DEVICE, &jsl_info),
+ 	INTEL_TGL_IDS(INTEL_VGA_DEVICE, &tgl_info),

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Build and install the patched intel-lpss-pci module (adds Lakefield LPSS SPI1, PCI 8086:98ab,
+# which has no driver upstream; a driverless PCI function stays in D0 through s2idle and blocks
+# S0ix) for one kernel.
+#   lkf-lpss-build <kernel-release>                build + install to /lib/modules/<kver>/updates
+#   lkf-lpss-build <kernel-release> --no-install   build only (for testing), prints module path
+# Fetches the matching upstream intel-lpss-pci.c + intel-lpss.h (signed tag, verified), applies
+# the patch, builds only intel-lpss-pci.ko against the installed headers. On failure nothing is
+# installed (stock module stays, i.e. higher battery drain while suspended).
+# The common flow lives in lkf-build.sh (installed at /usr/local/lib/lkf/; a copy next to this
+# script wins, which is how the dry run works: copy this script, ../intel-lpss-pci-lkf.patch,
+# ../Kbuild.lpss, ../../lib/lkf-build.sh and ../../lib/keys/gregkh.asc (into keys/) into one
+# directory, then
+#   LKF_CACHE=<dir>/cache <dir>/lkf-lpss-build $(uname -r) --no-install ).
+set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
+for l in "$HERE/lkf-build.sh" /usr/local/lib/lkf/lkf-build.sh; do
+	[[ -r $l ]] && { source "$l"; break; }
+done
+declare -F lkf_build_main >/dev/null || { echo "lkf-lpss: lkf-build.sh not found" >&2; exit 1; }
+
+COMP=lpss
+NOTIFY_APP="X1 Fold suspend power"
+FAIL_TITLE="LPSS driver rebuild failed for"
+FAIL_HINT="Deep sleep (S0ix) blocked on this kernel: higher battery drain while suspended."
+SPARSE_PATHS=(/drivers/mfd/intel-lpss-pci.c /drivers/mfd/intel-lpss.h)
+CHECK_FILES=(drivers/mfd/intel-lpss-pci.c drivers/mfd/intel-lpss.h)
+SRC_REL=drivers/mfd
+PATCH_NAME=intel-lpss-pci-lkf.patch
+KBUILD_NAME=Kbuild.lpss
+MODULE=intel-lpss-pci   # file name (dashes), as the stock module
+
+lkf_check_module() {
+	local aliases
+	aliases=$(modinfo -F alias "$1")   # capture first: grep -q + pipefail = SIGPIPE race
+	[[ $aliases == *v00008086d000098ABsv* ]] || fail "built module lacks the 8086:98ab alias"
+}
+lkf_post_install() {
+	# The module may be inside the initramfs (autodetect, the Bluetooth LUKS hook), and then
+	# the stock copy from there keeps loading: always rebuild the UKI. (From the pacman hook
+	# pacman's own mkinitcpio pass follows and picks the module up.) Not reloaded live: it
+	# drives the Bluetooth UART and the I2C buses.
+	lkf_rebuild_initramfs "patched intel-lpss-pci" "the fix takes effect only after the next initramfs rebuild"
+	notify "LPSS driver ready for $KVER" "The fix for deep sleep (S0ix) applies after you reboot."
+}
+
+lkf_build_main "$@"

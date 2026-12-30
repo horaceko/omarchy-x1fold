@@ -1,0 +1,12 @@
+[Unit]
+Description=Build patched hci_uart (X1 Fold UART Bluetooth) for kernel %i
+Documentation=https://github.com/horaceko/omarchy-x1fold
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/lkf-bt/lkf-bt-build %i
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min

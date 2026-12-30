@@ -1,0 +1,17 @@
+[Unit]
+Description=Blur and darken the X1 Fold's screen as it folds shut
+Documentation=https://github.com/horaceko/omarchy-x1fold
+After=dbus.socket graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Tuning: systemctl --user edit lkf-fold-anim, then override ExecStart= (an empty ExecStart=
+# line first) with options, see lkf-fold-anim --help: --start 97 (switch-off angle),
+# --full-at 20 (angle of full dimming and blur), --dim 0.95, --blur 48 (px).
+ExecStart=/usr/local/lib/lkf-fold/lkf-fold-anim
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

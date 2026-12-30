@@ -1,0 +1,11 @@
+[Unit]
+Description=Ensure patched intel-lpss-pci (X1 Fold LPSS SPI1, for S0ix) exists for installed kernels
+Documentation=https://github.com/horaceko/omarchy-x1fold
+
+[Service]
+Type=oneshot
+# queue the builds: boot must not wait for them
+ExecStart=/usr/local/lib/lkf-lpss/lkf-lpss-sync --queue
+
+[Install]
+WantedBy=multi-user.target

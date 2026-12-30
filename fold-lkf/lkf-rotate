@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Turn the X1 Fold's picture with the device (accelerometer via iio-sensor-proxy).
+
+Daemon (no arguments; runs as the systemd user service lkf-rotate.service): claims the
+accelerometer from iio-sensor-proxy and writes its orientation (normal, left-up, right-up,
+bottom-up) to $XDG_RUNTIME_DIR/lkf-orientation, then asks Hyprland to apply it right away
+(`hyprctl eval "lkf_fold.poll()"`). The Hyprland side is fold-dock.lua, which also reads the
+file on its own 1 s poll (so it picks the orientation up again after a config reload) and
+keeps the picture upright in the laptop pose while the keyboard lies on the screen.
+
+  lkf-rotate lock      keep the current orientation
+  lkf-rotate unlock    follow the device again
+  lkf-rotate toggle    lock <-> unlock (for a key binding)
+  lkf-rotate status    print orientation and lock state
+"""
+import os
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib
+
+PROXY = "net.hadess.SensorProxy"
+PROXY_PATH = "/net/hadess/SensorProxy"
+ORIENTATIONS = ("normal", "left-up", "right-up", "bottom-up")
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+ORIENTATION_FILE = os.path.join(RUNTIME, "lkf-orientation")
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+LOCK_FILE = os.path.join(STATE, "lkf-rotate", "locked")
+
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def locked():
+    return os.path.exists(LOCK_FILE)
+
+
+def proxy_orientation():
+    """The proxy's current orientation (only meaningful while someone holds a claim)."""
+    reply = bus.call_sync(PROXY, PROXY_PATH, "org.freedesktop.DBus.Properties", "Get",
+                          GLib.Variant("(ss)", (PROXY, "AccelerometerOrientation")),
+                          GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 5000, None)
+    return reply.unpack()[0]
+
+
+def current():
+    try:
+        with open(ORIENTATION_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return None  # fold-dock.lua treats this as normal
+
+
+def hyprland_env():
+    # Started before uwsm imported Hyprland's environment (or Hyprland restarted since), the
+    # service has no or a stale HYPRLAND_INSTANCE_SIGNATURE and every hyprctl call fails, so
+    # the picture only turned on fold-dock.lua's slow poll. Use the newest running instance.
+    env = dict(os.environ)
+    hypr = os.path.join(RUNTIME, "hypr")
+    sig = env.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig and os.path.exists(os.path.join(hypr, sig, ".socket.sock")):
+        return env
+    try:
+        socks = [os.path.join(hypr, d, ".socket.sock") for d in os.listdir(hypr)]
+        socks = [s for s in socks if os.path.exists(s)]
+    except OSError:
+        socks = []
+    if socks:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = os.path.basename(
+            os.path.dirname(max(socks, key=os.path.getmtime)))
+    return env
+
+
+poke_error = None
+
+
+def poke_hyprland():
+    # Hyprland may not run (yet); fold-dock.lua reads the file on its own poll anyway.
+    global poke_error
+    try:
+        r = subprocess.run(["hyprctl", "eval", "if lkf_fold and lkf_fold.poll then lkf_fold.poll() end"],
+                           env=hyprland_env(), capture_output=True, text=True, timeout=5)
+        out = (r.stdout + r.stderr).strip()
+        err = None if r.returncode == 0 and out == "ok" else out or f"exit {r.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err = str(e)
+    if err != poke_error:  # log each new failure once, and the recovery
+        log(f"hyprctl eval failed: {err}" if err else "hyprctl eval works again")
+        poke_error = err
+
+
+def publish(orientation, force=False):
+    if orientation not in ORIENTATIONS:
+        return  # "undefined": lying flat or not known yet; keep the last one
+    if (locked() and not force) or orientation == current():
+        return
+    tmp = ORIENTATION_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(orientation + "\n")
+    os.replace(tmp, ORIENTATION_FILE)
+    log(f"orientation: {orientation}")
+    poke_hyprland()
+
+
+def on_properties_changed(_conn, _sender, _path, _iface, _signal, params):
+    iface, changed, _invalidated = params.unpack()
+    if iface == PROXY and "AccelerometerOrientation" in changed:
+        # No debounce: iio-sensor-proxy already samples only every 700 ms and its
+        # thresholds held steady in tests (2026-10-14: 9 turns, 0 flaps), so a timer here only
+        # added a flat 1 s to every turn.
+        publish(changed["AccelerometerOrientation"])
+
+
+def on_proxy_appeared(_conn, _name, _owner):
+    try:
+        bus.call_sync(PROXY, PROXY_PATH, PROXY, "ClaimAccelerometer", None, None,
+                      Gio.DBusCallFlags.NONE, 5000, None)
+        orientation = proxy_orientation()
+    except GLib.Error as e:
+        log(f"iio-sensor-proxy: {e.message}")
+        return
+    log(f"iio-sensor-proxy up, orientation {orientation}{' (locked)' if locked() else ''}")
+    publish(orientation)
+
+
+def on_proxy_vanished(_conn, _name):
+    log("iio-sensor-proxy gone; keeping the last orientation")
+
+
+def daemon():
+    if not os.path.exists(ORIENTATION_FILE):
+        publish("normal", force=True)
+    bus.signal_subscribe(PROXY, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                         PROXY_PATH, None, Gio.DBusSignalFlags.NONE, on_properties_changed)
+    # The bus starts iio-sensor-proxy on demand (it is also started by udev).
+    Gio.bus_watch_name_on_connection(bus, PROXY, Gio.BusNameWatcherFlags.AUTO_START,
+                                     on_proxy_appeared, on_proxy_vanished)
+    GLib.MainLoop().run()
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else None
+    if cmd is None:
+        daemon()
+    elif cmd in ("lock", "unlock", "toggle"):
+        lock = not locked() if cmd == "toggle" else cmd == "lock"
+        if lock:
+            os.makedirs(os.path.dirname(LOCK_FILE), exist_ok=True)
+            open(LOCK_FILE, "w").close()
+        else:
+            try:
+                os.remove(LOCK_FILE)
+            except FileNotFoundError:
+                pass
+            try:
+                publish(proxy_orientation())  # catch up with the device
+            except GLib.Error:
+                pass
+        print(f"rotation {'locked' if lock else 'follows the device'} ({current() or 'normal'})")
+    elif cmd == "status":
+        print(f"{current() or 'normal'}{' (locked)' if locked() else ''}")
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)
+
+
+main()

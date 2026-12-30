@@ -1,0 +1,8 @@
+# Allow-list: only what's needed to install the patched hci_uart is tracked. Everything else
+# here (upstream drivers/bluetooth copies, build output, the probe driver, test scripts and
+# their logs) is a local byproduct of development.
+/*
+!/.gitignore
+!/hci-intel-int33e4.patch
+!/Kbuild.hci_uart
+!/autobuild/

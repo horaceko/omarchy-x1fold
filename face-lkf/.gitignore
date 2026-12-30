@@ -1,0 +1,11 @@
+# Allow-list: only what's needed to install face unlock is tracked.
+/*
+!/.gitignore
+!/setup.sh
+!/lkf-ir-emitter.c
+!/73-lkf-face-ir.rules
+!/92-lkf-face-shell.hook
+!/92-lkf-face-polkit.hook
+!/omarchy-lock-face.patch
+!/omarchy-polkit-face.patch
+!/pam.d/
